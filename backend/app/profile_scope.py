@@ -142,6 +142,9 @@ def requested_profile_candidates(text: str, context: ProfileContext | None) -> t
     profile_word_indexes = [index for index, word in enumerate(words) if word == "profile"]
     matches: dict[str, ProfileReference] = {}
     for profile in context.profiles:
+        # Global View describes the session; it is not a business-record owner.
+        if profile.profile_id == "0" or profile.kind == "global":
+            continue
         names = (profile.name, *profile.aliases)
         aliases = set().union(*(_profile_aliases(name) for name in names))
         exact_match = any(_contains_profile_name(text, name) for name in names)

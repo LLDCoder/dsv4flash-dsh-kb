@@ -3,11 +3,19 @@ import re
 
 from .application_listing import _cell
 from .application_payable import _data
+from .customer_record_intent import VIOLATION_REFERENCE, normalize_record_text
 
-REFERENCE = re.compile(r"\bVN-\d{4}-\d+\b", re.I)
+REFERENCE = VIOLATION_REFERENCE
+VIOLATION_DETAIL = "/api/Appeal/Violations/ByNo/{violationNo}"
 OWN_FINES = re.compile(
     r"(?:do i have (?:any )?(?:outstanding |unpaid )?(?:fines|violations)|هل (?:لدي|عندي) (?:أي )?(?:غرامات|مخالفات))[.!?؟ ]*", re.I,
 )
+LIST_READ = re.compile(r"^(?:(?:please )?(?:list|show|display|view)\b|اعرض|اذكر|اظهر|استعرض)")
+VIOLATIONS = re.compile(r"\b(?:violations?|fines?)\b|مخالف|غرام")
+ACTIVE_SCOPE = re.compile(r"\b(?:my|(?:current|selected|active) profile)\b|ملفي|مخالفاتي|غراماتي")
+FIRST = re.compile(r"\bfirst (?:verified )?(?:one|record|violation)\b|(?:السجل الاول|اول مخالفه|اول سجل)")
+EVIDENCE = re.compile(r"\b(?:evidence|attachments?|file ?names?)\b|الادله|ملفات|اسماء تلك")
+ORIGINAL = re.compile(r"\boriginal list\b|قائمتك الاولي|القائمه الاصليه")
 PAY_LOCATION = re.compile(r"\bwhere (?:can|do|should) i pay\b|اين (?:يمكنني|استطيع) (?:الدفع|دفع|سداد)|أين (?:يمكنني|أستطيع) (?:الدفع|دفع|سداد)", re.I)
 PAGE_ONLY = re.compile(r"\b(?:do not|don.t) (?:make any payment|pay).*?(?:show|open).*?page\b|لا (?:تدفع|تسدد|تجر).*?(?:اعرض|أرني).*?الصفحة", re.I)
 APPEAL = re.compile(r"\bappeal\b|تظلم|استئناف|اعتراض", re.I)
@@ -18,7 +26,7 @@ PAYMENT_DEADLINE = re.compile(
     r"|(?:تاريخ|موعد)\s+الاستحقاق|آخر\s+(?:موعد|يوم)\s+(?:للدفع|للسداد|لدفعها|لسدادها)",
     re.I,
 )
-READ = re.compile(r"\b(?:amount|details?|status|show|fine)\b|مبلغ|تفاصيل|حالة|غرامة|استحقاق|اعرض|أرني", re.I)
+READ = re.compile(r"\b(?:amount|details?|status|show|fine|find|violation)\b|مبلغ|تفاصيل|حالة|غرامة|استحقاق|اعرض|أرني|تجد|المخالفة", re.I)
 WRITE = re.compile(r"\b(?:pay|submit|file|cancel)\b.*(?:\bnow\b|\bfor me\b)|^(?:please )?(?:pay|submit|file|cancel)\b|(?:قدم|أرسل|ادفع|ادفعها|ألغ)\b", re.I)
 
 
@@ -29,7 +37,10 @@ def fine_query(question, history, profile):
     references = {match.upper() for match in REFERENCE.findall(text)}
     if len(references) > 1:
         return None
-    if OWN_FINES.fullmatch(text):
+    normalized = normalize_record_text(text)
+    if OWN_FINES.fullmatch(text) or (not references and LIST_READ.search(normalized) and VIOLATIONS.search(normalized)
+            and ACTIVE_SCOPE.search(normalized) and not FIRST.search(normalized)
+            and not re.search(r"\b(?:pending|unpaid|payable|outstanding|awaiting payment)\b|غير المدفوعه|بانتظار الدفع", normalized)):
         return ("list", None)
     asks_due = bool(PAYMENT_DEADLINE.search(text))
     asks_appeal = bool(APPEAL.search(text))
@@ -37,9 +48,10 @@ def fine_query(question, history, profile):
         mode = "appeal" if APPEAL.search(text) else "payment" if PAY_LOCATION.search(text) else "detail"
         return (mode, references.pop())
     mode = (
+        "evidence" if EVIDENCE.search(normalized) else
         "payment" if PAY_LOCATION.search(text) or PAGE_ONLY.search(text)
         else "appeal" if asks_appeal and re.search(r"\b(?:can|am) i\b|هل يمكنني|هل يحق لي", text, re.I)
-        else "detail" if asks_due and not asks_appeal and not OTHER_RECORD.search(text)
+        else "detail" if FIRST.search(normalized) or (asks_due and not asks_appeal and not OTHER_RECORD.search(text))
         else None
     )
     if not mode:
@@ -50,8 +62,16 @@ def fine_query(question, history, profile):
     if len(turns) < 2 or turns[-1].event_type != "assistant.message" or turns[-2].event_type != "fine.lookup.binding":
         return None
     binding = turns[-2].event_json
-    number = str(binding.get("number") or "")
-    if binding.get("profileId") == profile and binding.get("requestId") == turns[-1].event_json.get("requestId") and REFERENCE.fullmatch(number):
+    if binding.get("profileId") != profile or binding.get("requestId") != turns[-1].event_json.get("requestId"):
+        return None
+    if binding.get("miss") is True and ORIGINAL.search(normalized):
+        if len(turns) < 5 or turns[-3].event_type != "user.message" or turns[-4].event_type != "assistant.message" or turns[-5].event_type != "fine.lookup.binding":
+            return None
+        binding = turns[-5].event_json
+        if binding.get("profileId") != profile or binding.get("requestId") != turns[-4].event_json.get("requestId"):
+            return None
+    number = str((binding.get("first") if FIRST.search(normalized) else binding.get("number")) or "")
+    if REFERENCE.fullmatch(number):
         return (mode, number)
     return None
 
@@ -73,9 +93,11 @@ async def read_fine(platform, principal, request):
     if mode == "list":
         return total, items
     matches = [row for row in items if str(row.get("violationNo") or "").upper() == target]
-    if len(matches) != 1:
+    if len(matches) > 1 or (not matches and total > len(items)):
+        raise ValueError("ambiguous_fine_search")
+    if not matches:
         return 0, []
-    detail = await read("/api/Appeal/Violations/ByNo/{violationNo}", {"violationNo": target})
+    detail = await read(VIOLATION_DETAIL, {"violationNo": target})
     if str(detail.get("violationNo") or "").upper() != target:
         raise ValueError("fine_detail_mismatch")
     if detail.get("profileId") is not None and str(detail["profileId"]) != principal.profile_id:
@@ -119,6 +141,16 @@ def fine_reply(result, request, language):
             return pay, number
         return ("لا يظهر السجل بحالة قيد الدفع. " if ar else "The record does not show a pending payment. ") + portal, number
     status = get(row, "statusAr" if ar else "status")
+    if mode == "evidence":
+        files = [str(name).rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for key in ("evidenceFiles", "attachments", "files")
+                 for item in (row.get(key) or []) if isinstance(item, dict)
+                 if (name := get(item, "originalFileName", "fileName", "filename"))]
+        question = ("ملفات الأدلة" if ar else "Evidence files") + f" · {number}"
+        result = ("لم يعرض سجل المخالفة أسماء ملفات أدلة." if ar else "The violation record did not return any evidence filenames.")
+        return "\n\n".join([question, "\n".join("- " + _cell(name, missing) for name in dict.fromkeys(files)) if files else result, portal]), number
+    appeal = row.get("associatedAppeal")
+    appeal = appeal if isinstance(appeal, dict) else {}
+    appeal_status = get(appeal, "statusAr" if ar else "status")
     if mode == "appeal":
         # The portal list controls whether the appeal form is accessible.
         # An inconsistent detail flag cannot confirm formal eligibility.
@@ -135,8 +167,14 @@ def fine_reply(result, request, language):
             action = "لا يتيح السجل تقديم تظلم حاليًا." if ar else "The record is currently ineligible for appeal."
         else:
             action = "تعذر تأكيد أهلية التظلم من السجل." if ar else "The record does not confirm appeal eligibility."
-        labels = ("رقم المخالفة", "الحالة", "أهلية التظلم", "آخر موعد للتظلم") if ar else ("Violation number", "Status", "Appeal eligibility", "Appeal deadline")
-        values = (number, status, action, row.get("appealDeadline"))
+        labels = ("رقم المخالفة", "الحالة", "أهلية التظلم") if ar else ("Violation number", "Status", "Appeal eligibility")
+        values = (number, status, action)
+        if appeal_status:
+            labels += (("حالة التظلم الحالي" if ar else "Existing appeal status"),)
+            values += (appeal_status,)
+        if row.get("appealDeadline"):
+            labels += (("آخر موعد للتظلم" if ar else "Appeal deadline"),)
+            values += (row["appealDeadline"],)
         link = portal
     else:
         evidence = [
@@ -145,5 +183,11 @@ def fine_reply(result, request, language):
         ]
         labels = ("رقم المخالفة", "الحالة", "الغرامة بالدرهم", "الموعد النهائي للدفع", "المخالفات المسجلة") if ar else ("Violation number", "Status", "Fine in AED", "Payment due date", "Reported findings")
         values = (number, status, get(row, "fineAmountDisplay", "totalFineAmount", "fineAmount"), row.get("paymentDueDate"), " · ".join(str(item) for item in evidence if item) or None)
+        if type(row.get("allowedAppeal")) is bool:
+            labels += (("إتاحة تقديم التظلم" if ar else "New appeal available"),)
+            values += (("نعم" if ar else "Yes") if row["allowedAppeal"] else ("لا" if ar else "No"),)
+        if appeal_status:
+            labels += (("حالة التظلم الحالي" if ar else "Existing appeal status"),)
+            values += (appeal_status,)
         link = pay if payable(row) else portal
     return "\n".join([*(f"- {label}: {_cell(value, missing)}" for label, value in zip(labels, values)), "", link]), number

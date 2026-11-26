@@ -1,4 +1,5 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
@@ -9,6 +10,8 @@ from .api import make_router
 from .config import get_settings
 from .console_auth import ConsoleAuthMiddleware
 from .db import ConfigEntry, SessionLocal, init_db
+from .handoff import handoff_lifespan, make_handoff_router
+from .turn_timing import install_turn_timing
 from .llm import LLMAdapter
 from .knowledge import KnowledgeGatewayClient
 from .ocr import OCRGatewayClient
@@ -19,6 +22,7 @@ from sqlalchemy import select
 
 
 settings = get_settings()
+install_turn_timing()
 runtime_manager = RuntimeManager(settings.runtime_idle_ttl_seconds)
 broker = EventBroker()
 llm = LLMAdapter(settings)
@@ -29,7 +33,7 @@ service = DSHService(runtime_manager, llm, broker, ocr, knowledge, platform)
 
 
 @asynccontextmanager
-async def _runtime_lifespan(app: FastAPI):
+async def runtime_lifespan(app: FastAPI):
     # Code-only restarts must not migrate or reseed the existing database.
     if settings.database_init_enabled:
         await init_db()
@@ -39,7 +43,8 @@ async def _runtime_lifespan(app: FastAPI):
     # before the application lifespan begins.
     async with SessionLocal() as db:
         entries = list((await db.execute(select(ConfigEntry).where(ConfigEntry.scope == "system"))).scalars().all())
-        await service.apply_config_entries(entries)
+        if os.getenv("CUSTOMER_STG_LOAD_RUNTIME_CONFIG", "true").lower() == "true":
+            await service.apply_config_entries(entries)
     stop = asyncio.Event()
 
     async def sweeper() -> None:
@@ -48,6 +53,8 @@ async def _runtime_lifespan(app: FastAPI):
             await runtime_manager.sweep()
 
     async def audit_sweeper() -> None:
+        if os.getenv("CUSTOMER_STG_AUDIT_CLEANUP", "true").lower() != "true":
+            return
         while not stop.is_set():
             with suppress(Exception):
                 await service.purge_expired_audit()
@@ -74,22 +81,8 @@ async def _runtime_lifespan(app: FastAPI):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from mcp_server.client import MCPToolClient
-    from .mcp_gateway import mcp_tool_gateway
-
-    async with _runtime_lifespan(app):
-        previous_gateway, previous_ocr = service.tool_gateway, service.ocr
-        client = MCPToolClient(settings.mcp_server_url, timeout=max(
-            settings.ocr_timeout_seconds, settings.platform_timeout_seconds,
-            settings.knowledge_timeout_seconds * max(1, settings.knowledge_retry_attempts)
-        ) + 10)
-        async with client.connection():
-            gateway = mcp_tool_gateway(client)
-            service.tool_gateway, service.ocr = gateway, gateway.ocr
-            try:
-                yield
-            finally:
-                service.tool_gateway, service.ocr = previous_gateway, previous_ocr
+    async with runtime_lifespan(app), handoff_lifespan():
+        yield
 
 
 app = FastAPI(
@@ -104,6 +97,7 @@ app = FastAPI(
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list or ["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(ConsoleAuthMiddleware, get_password=lambda: service.console_password)
 app.include_router(make_router(service))
+app.include_router(make_handoff_router(service))
 
 
 def custom_openapi():
@@ -209,10 +203,7 @@ app.openapi = custom_openapi
 
 @app.get("/healthz")
 async def healthz():
-    """Report the active Customer tool transport. MCP indicates a completed startup handshake."""
-    from .mcp_gateway import MCPPlatformGateway
     return {
-        "toolTransport": "mcp" if isinstance(service.tool_gateway.platform, MCPPlatformGateway) else "direct",
         "status": "ok",
         "service": settings.app_name,
         "runtimeMode": "embedded-lease-mvp",

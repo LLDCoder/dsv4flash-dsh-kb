@@ -1,0 +1,205 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Customer STG Platform Gateway 业务读取",
+    "version": "1.0.0",
+    "description": "Customer Chatbot 专用 STG 业务读取服务。支持下列操作。接入浏览器会话前需完成独立的聊天鉴权和其他问答依赖。"
+  },
+  "servers": [
+    {
+      "url": "http://customer-platform-gateway:8102"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "UMCSession": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "paths": {
+    "/applications/page": {
+      "post": {
+        "summary": "读取当前 UMC 会话的申请列表",
+        "description": "先调用 UMC GetUserInfo 验证当前会话，再将原始 Bearer 会话转发到 /api/MyRequest/ApplicationPage，由 UMC 应用 Profile 权限。",
+        "security": [
+          {
+            "UMCSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UMC 返回的 JSON 业务响应"
+          },
+          "400": {
+            "description": "查询参数无效"
+          },
+          "401": {
+            "description": "UMC 会话缺失或无效"
+          },
+          "403": {
+            "description": "UMC 拒绝访问"
+          },
+          "404": {
+            "description": "UMC 对应资源或业务路由不存在"
+          },
+          "413": {
+            "description": "查询请求体过大"
+          },
+          "502": {
+            "description": "UMC 查询或身份校验服务不可用"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "example": {
+                "pageIndex": 1,
+                "pageSize": 10
+              }
+            }
+          }
+        }
+      }
+    },
+    "/licenses-permits/query": {
+      "post": {
+        "summary": "查询当前 UMC 会话的许可或许可证",
+        "description": "先调用 UMC GetUserInfo 验证当前会话，再将原始 Bearer 会话转发到 /api/licenses-permits/query，由 UMC 应用 Profile 权限。",
+        "security": [
+          {
+            "UMCSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UMC 返回的 JSON 业务响应"
+          },
+          "400": {
+            "description": "查询参数无效"
+          },
+          "401": {
+            "description": "UMC 会话缺失或无效"
+          },
+          "403": {
+            "description": "UMC 拒绝访问"
+          },
+          "404": {
+            "description": "UMC 对应资源或业务路由不存在"
+          },
+          "413": {
+            "description": "查询请求体过大"
+          },
+          "502": {
+            "description": "UMC 查询或身份校验服务不可用"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "/licenses/statistics": {
+      "get": {
+        "summary": "读取许可统计",
+        "description": "先调用 UMC GetUserInfo 验证当前会话，再将原始 Bearer 会话转发到 /api/license/statistics，由 UMC 应用 Profile 权限。",
+        "security": [
+          {
+            "UMCSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UMC 返回的 JSON 业务响应"
+          },
+          "400": {
+            "description": "查询参数无效"
+          },
+          "401": {
+            "description": "UMC 会话缺失或无效"
+          },
+          "403": {
+            "description": "UMC 拒绝访问"
+          },
+          "404": {
+            "description": "UMC 对应资源或业务路由不存在"
+          },
+          "413": {
+            "description": "查询请求体过大"
+          },
+          "502": {
+            "description": "UMC 查询或身份校验服务不可用"
+          }
+        }
+      }
+    },
+    "/licenses-permits/action-needed": {
+      "get": {
+        "summary": "读取需要办理的许可事项",
+        "description": "先调用 UMC GetUserInfo 验证当前会话，再将原始 Bearer 会话转发到 /api/licenses-permits/action-needed，由 UMC 应用 Profile 权限。",
+        "security": [
+          {
+            "UMCSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UMC 返回的 JSON 业务响应"
+          },
+          "400": {
+            "description": "查询参数无效"
+          },
+          "401": {
+            "description": "UMC 会话缺失或无效"
+          },
+          "403": {
+            "description": "UMC 拒绝访问"
+          },
+          "404": {
+            "description": "UMC 对应资源或业务路由不存在"
+          },
+          "413": {
+            "description": "查询请求体过大"
+          },
+          "502": {
+            "description": "UMC 查询或身份校验服务不可用"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "验证服务状态",
+        "responses": {
+          "200": {
+            "description": "Customer STG Platform Gateway 已启动"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "读取服务 OpenAPI",
+        "responses": {
+          "200": {
+            "description": "当前接口说明"
+          }
+        }
+      }
+    }
+  }
+}

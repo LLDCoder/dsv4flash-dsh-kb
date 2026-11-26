@@ -8,6 +8,7 @@ from .knowledge import KnowledgeGatewayClient
 from .ocr import OCRGatewayClient
 from .platform import PlatformGatewayClient
 from .principal import Principal
+from .handoff_context import current_handoff
 from .profile_scope import ProfileContext, bind_active_profile
 from .tool_registry import SYSTEM_DEFAULT_TOOL_NAMES
 
@@ -159,6 +160,15 @@ class ToolGateway:
         )
         if allowed_tools is not None and tool_name not in allowed_tools:
             return {"ok": False, "code": "tool_not_allowed_for_skill", "toolName": tool_name}
+        handoff = current_handoff.get()
+        definition = tool_definition or {}
+        if handoff and (
+            definition.get("sideEffect", definition.get("side_effect", "read")) != "read"
+            or definition.get("confirmationRequired", definition.get("confirmation_required", False))
+            or tool_name == "umc.add_application"
+        ):
+            handoff.out_of_scope = True
+            return {"ok": False, "code": "out_of_scope", "toolName": tool_name}
         if (
             tool_definition
             and tool_name not in SYSTEM_DEFAULT_TOOL_NAMES

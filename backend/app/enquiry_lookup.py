@@ -3,20 +3,29 @@ import re
 
 from .application_listing import _cell
 from .application_payable import _data, _id
+from .customer_record_intent import normalize_record_text
 
-NUMBER = re.compile(r"\bHC-\d{2}-\d{4}-\d+\b", re.I)
+NUMBER = re.compile(r"\bHC-\d{2}-(?:\d{2}|\d{4})-\d{1,18}\b", re.I)
 LIST = re.compile(
     r"(?:(?:show|list|display)(?: me)? my (?:enquiries and complaints|inquiries and complaints|complaints and enquir(?:y|ies)|complaints|enquiries|inquiries)(?: again)?|"
     r"(?:اعرض|أرني|أعرض) (?:استفساراتي وشكاواي|شكاواي واستفساراتي|شكاواي|استفساراتي)(?: مرة أخرى| مجددًا)?)"
     r"[.!?؟ ]*", re.I,
 )
 ORDINAL = re.compile(r"(?:(?:view|show|open) (?:the )?(first|second|third) (?:item|record|one)|(?:اعرض|أرني|افتح) (?:العنصر|السجل) (الأول|الثاني|الثالث))[.!?؟ ]*", re.I)
+STATUS_COUNTS = re.compile(
+    r'(?:(?:how many are |how many (?:enquiries|complaints|records) are )resolved and how many are (?:still )?under processing'
+    r'|كم (?:عدد )?(?:(?:الاستفسارات والشكاوى|السجلات) التي تم حلها وكم منها|ما تم حله[،,]? وكم (?:عدد )?ما (?:لا يزال )?) ?قيد المعالجة)[.!?؟ ]*', re.I)
 FOLLOW = re.compile(
     r"\b(?:that|this|same)\s+(?:enquiry|inquiry|complaint|ticket|record)\b|\bwhat service is it about\b"
-    r"|ذلك الاستفسار|هذه الشكوى|هذا الاستفسار|نفس الشكوى|ما الخدمة المرتبطة|ذلك السجل", re.I,
+    r"|ذلك الاستفسار|هذه الشكوى|هذا الاستفسار|نفس الشكوى|ما الخدمة المرتبطة|ذلك السجل|هذا السجل", re.I,
 )
-READ = re.compile(r"\b(?:show|details?|find|check|status|service|retrieve)\b|تفاصيل|حالة|اعرض|أرني", re.I)
-APPLICATION_NUMBER = re.compile(r"[A-Z]{2}-[0-9]+-[0-9]+-[0-9]+")
+READ = re.compile(r"\b(?:show|list|identify|details?|find|check|status|service|retrieve)\b|تفاصيل|حالة|اعرض|أرني|حدد", re.I)
+APPLICATION_NUMBER = re.compile(r"[A-Z]{1,8}(?:-[0-9]{1,16}){2,5}(?:_[0-9]{1,8})?")
+TOPIC = re.compile(r"\b(?:enquiries|inquiries|complaints)\b|استفسارات|شكاو")
+LIST_READ = re.compile(r"^(?:show|list|display|view|اعرض|اذكر|اظهر|استعرض)\b")
+OWN = re.compile(r"\b(?:my|visible to me|current profile)\b|استفساراتي|شكاواي|ملفي|الظاهره لي")
+ORIGINAL = re.compile(r"\boriginal list\b|قائمتك الاولي|القائمه الاصليه")
+FIRST_COMPLAINT = re.compile(r"\bfirst (?:verified )?complaint\b|الشكوي الاولي|اول شكوي")
 UNSUPPORTED = re.compile(r"\b(?:delete|cancel|submit|modify|change|upload|download|send|reply|close)\b|حذف|إلغاء|إرسال|تعديل|تنزيل", re.I)
 
 
@@ -34,32 +43,36 @@ def is_general_enquiry_policy(question):
 
 def enquiry_query(question, history, profile):
     text = question.strip()
+    normalized = normalize_record_text(text)
     if UNSUPPORTED.search(text) or text.startswith("/"):
         return None
     numbers = {number.upper() for number in NUMBER.findall(text)}
     if numbers:
         return ("exact", numbers.pop()) if len(numbers) == 1 and READ.search(text) else None
-    if LIST.fullmatch(text):
+    if re.search(r"\b(?:my|our) complaints\b|شكاواي", text, re.I) and re.search(
+        r"\b(?:under processing|being processed)\b|قيد المعالجة", text, re.I,
+    ):
+        return ("processing", None)
+    if LIST.fullmatch(text) or (LIST_READ.search(normalized) and OWN.search(normalized) and TOPIC.search(normalized)
+                                 and not ORIGINAL.search(normalized)):
         category = None
         if re.search(r"my complaints(?: again)?[.!? ]*$|شكاواي(?: مرة أخرى| مجددًا)?[.!?؟ ]*$", text, re.I) and not re.search(r"\band\b|وشكاواي",text):
             category = 2  # Customer EnquiryType contract.
         if re.search(r"my (?:enquiries|inquiries)(?: again)?[.!? ]*$|استفساراتي(?: مرة أخرى| مجددًا)?[.!?؟ ]*$", text, re.I) and not re.search(r"\band\b|واستفساراتي",text):
             category = 1
-        return ("list", category)
-    if re.search(r"\b(?:my|our) complaints\b|شكاواي", text, re.I) and re.search(
-        r"\b(?:under processing|being processed)\b|قيد المعالجة", text, re.I,
-    ):
-        return ("processing", None)
+        return ("list_first_complaint" if FIRST_COMPLAINT.search(normalized) else "list", category)
     service_filter = re.search(
-        r"\b(?:keep|filter|show|limit)\b.*\bmedia services?\b|(?:احتفظ|صفّ|اعرض).*خدمات إعلامية",
-        text, re.I,
+        r"\b(?:keep|filter|show|limit)\b.*\bmedia services?\b|(?:احتفظ|صف|اعرض|ابق).*(?:ال)?خدمات (?:ال)?اعلاميه",
+        normalized, re.I,
     )
     linked_details = re.search(
-        r"\b(?:application|request) status\b.*\bdetails?\b|حالة (?:الطلب|المعاملة).*تفاصيل",
+        r"\blinked (?:application|request)\b.*\bdetails?\b|\bstatus\b.*\blinked (?:application|request)\b|حالة .*الطلب المرتبط|حالة (?:الطلب|المعاملة).*تفاصيل",
         text, re.I,
     )
-    ordinal = ORDINAL.fullmatch(text)
-    if not ordinal and not service_filter and not linked_details and not FOLLOW.search(text):
+    ordinal = ORDINAL.match(text.rstrip(".?!؟ "))
+    original_complaint = bool(ORIGINAL.search(normalized) and FIRST_COMPLAINT.search(normalized))
+    counts = STATUS_COUNTS.fullmatch(text)
+    if not counts and not ordinal and not service_filter and not linked_details and not original_complaint and not FOLLOW.search(text):
         return None
     turns = [event for event in history if event.event_type in {"user.message", "assistant.message", "enquiry.lookup.binding"}]
     if turns and turns[-1].event_type == "user.message":
@@ -69,6 +82,17 @@ def enquiry_query(question, history, profile):
     binding = turns[-2].event_json
     if binding.get("profileId") != profile or binding.get("requestId") != turns[-1].event_json.get("requestId"):
         return None
+    if original_complaint:
+        if binding.get("mode") == "exact" and not binding.get("references"):
+            if len(turns) < 5 or turns[-3].event_type != "user.message" or turns[-4].event_type != "assistant.message" or turns[-5].event_type != "enquiry.lookup.binding":
+                return None
+            binding = turns[-5].event_json
+            if binding.get("profileId") != profile or binding.get("requestId") != turns[-4].event_json.get("requestId"):
+                return None
+        selected = str(binding.get("firstComplaint") or "")
+        return ("exact", selected) if NUMBER.fullmatch(selected) else None
+    if counts:
+        return ('counts', None) if binding.get('mode') == 'list' and binding.get('category') is None else None
     references = binding.get("references") or []
     if linked_details and binding.get("mode") == "exact" and len(references) == 1:
         reference = references[0]
@@ -76,7 +100,7 @@ def enquiry_query(question, history, profile):
     if service_filter:
         return ("processing", "service_category_unavailable") if binding.get("mode") == "processing" else None
     if ordinal:
-        if binding.get("mode") != "list":
+        if binding.get("mode") not in {"list", "list_first_complaint"}:
             return None
         word = (ordinal.group(1) or ordinal.group(2)).casefold()
         index = {"first": 0, "second": 1, "third": 2, "الأول": 0, "الثاني": 1, "الثالث": 2}[word]
@@ -92,6 +116,12 @@ async def read_enquiry(platform, principal, selection):
         return _data(await platform.invoke_swagger_tool("GET", path, params, umc_token=principal.umc_token, request_id=principal.request_id))
 
     mode, selector = selection
+    if mode == 'counts':
+        data = await read('/api/Enquiry/Status/Count')
+        keys = ('resolvedCount','underProcessingCount')
+        if any(type(data.get(key)) is not int or data[key] < 0 for key in keys):
+            raise ValueError('enquiry_status_count_shape')
+        return data, []
     params = {"PageIndex": 1, "PageSize": 10, "SortBy": "createdOn", "SortDirection": 1}
     if mode == "exact":
         params["EnquiryNumber"] = selector
@@ -123,7 +153,7 @@ async def read_enquiry(platform, principal, selection):
             raise PermissionError("enquiry_profile_mismatch")
         matching = [row for row in items if row.get("enquiryStatusId") == 1]  # Customer EnquiryStatus.UnderProcessing
         return len(matching), matching[:params["PageSize"]]
-    if mode == "list":
+    if mode in {"list", "list_first_complaint"}:
         return total, [row for row in items if NUMBER.fullmatch(str(row.get("enquiryNumber") or ""))]
     matches = [row for row in items if str(row.get("enquiryNumber") or "").upper() == selector]
     if not matches:
@@ -133,7 +163,7 @@ async def read_enquiry(platform, principal, selection):
     key = str(matches[0].get("id") or "")
     if not re.fullmatch(r"[1-9]\d{0,18}", key):
         raise ValueError("enquiry_identity_invalid")
-    detail = await read(f"/api/Enquiry/{key}/EnquiryInfo")
+    detail = await read(f"/api/Enquiry/{key}/EnquiryInfo", {"EnquiryNumber": selector})
     if str(detail.get("enquiryNumber") or "").upper() != selector:
         raise ValueError("enquiry_detail_mismatch")
     if detail.get("profileId") is not None and str(detail["profileId"]) != principal.profile_id:
@@ -147,6 +177,10 @@ def enquiry_reply(result, language, selection):
     ar = language == "ar"
     missing = "غير متاح" if ar else "Not available"
     link = "[الاستفسارات والشكاوى](/complaints)" if ar else "[Enquiries & Complaints](/complaints)"
+    if mode == 'counts':
+        resolved, processing = total['resolvedCount'], total['underProcessingCount']
+        return (f'في الملف المحدد: تم حل {resolved}، وقيد المعالجة {processing}. {link}' if ar else
+                f'In the selected Profile: **{resolved} resolved**, **{processing} under processing**. {link}')
 
     def label(row, name):
         item = row.get(name)
@@ -162,7 +196,7 @@ def enquiry_reply(result, language, selection):
         message = "لا توجد سجلات مطابقة في الملف الحالي." if ar else "No matching records were found in the selected Profile."
         return " ".join(filter(None, [service_note, message, link]))
     lines = [service_note, ""] if service_note else []
-    if mode in {"list", "processing"}:
+    if mode in {"list", "list_first_complaint", "processing"}:
         lines.extend([
             f"الإجمالي: {total}، المعروض: {len(rows)}" if ar else f"Total: {total}. Showing: {len(rows)}.",
             "",
@@ -172,6 +206,10 @@ def enquiry_reply(result, language, selection):
         for index, row in enumerate(rows, 1):
             fields = [str(index), row["enquiryNumber"], label(row,"enquiryTypeObj"), label(row,"serviceObj"), label(row,"enquiryStatusObj")]
             lines.append("| " + " | ".join(fields) + " |")
+        if mode == "list_first_complaint":
+            first = first_complaint(rows)
+            if first:
+                lines.append(("أول شكوى في القائمة: " if ar else "First complaint in the list: ") + first)
     else:
         row = rows[0]
         fields = [
@@ -187,7 +225,28 @@ def enquiry_reply(result, language, selection):
         if row.get("description"):
             fields.append(("وصف المشكلة" if ar else "Description", _cell(row["description"], missing)))
         lines.extend(f"- {field}: {value}" for field,value in fields)
+        history = row.get("enquiryHistors")
+        timeline = []
+        if isinstance(history, list):
+            for event in history[:12]:
+                if not isinstance(event, dict):
+                    continue
+                timestamp = event.get("createdOn") or event.get("eventDate")
+                status = label(event, "enquiryStatusObj")
+                if timestamp and status != missing:
+                    timeline.append(f"- {_cell(timestamp, missing)} · {status}")
+        if timeline:
+            lines.extend(["الأحداث المعروضة:" if ar else "Visible events:", *timeline])
+        lines.append("سجل الأحداث الكامل غير معروض في تفاصيل البوابة." if ar else "The portal detail does not expose a full event timeline.")
     return "\n".join([*lines, "", link])
+
+
+def first_complaint(rows):
+    for row in rows:
+        category = row.get("enquiryTypeObj")
+        if str(row.get("enquiryTypeId") or (category.get("id") if isinstance(category, dict) else None)) == "2":
+            return row["enquiryNumber"]
+    return None
 
 
 async def read_enquiry_application(platform, principal, reference):
@@ -224,7 +283,7 @@ async def read_linked_application(platform, principal, application_number):
     if application_id is None:
         raise ValueError("linked_application_identity_missing")
     detail = await read("GET", "/api/MyRequest/ApplicationDetail/{applicationId}", {
-        "applicationId": application_id,
+        "applicationId": application_id, "applicationNumber": application_number,
     })
     if detail.get("applicationNumber") != application_number or _id(detail.get("applicationId")) != application_id:
         raise ValueError("linked_application_detail_mismatch")

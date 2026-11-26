@@ -7,7 +7,6 @@ import json
 import logging
 import re
 from typing import Any
-from uuid import uuid4
 
 import httpx
 
@@ -56,90 +55,97 @@ def _application_list_match(result, question, previous_question):
     return matches[0] if len(matches) == 1 else None
 
 
-async def read_application_payable(platform, principal, context, settings, tool_name, arguments, result, question, previous_question):
-    """Calculate the portal preview from its frozen order and applicable fee rules."""
+PAYMENT_PREVIEW = "/api/payment-center/service-applications/pay-now/validate"
+_PAYMENT_QUERY = re.compile(
+    r"\b(?:pay(?:ment|able)?|amount\s+due|how much (?:is|do))\b"
+    r"|الدفع|المستحق|المبلغ|السداد|سداد", re.I,
+)
+_RELATED_PAYMENT_TASK = re.compile(r"\b(?:wallet|refund|receipt)\b|محفظ[هة]|استرداد|إيصال", re.I)
+
+
+async def read_application_payable(platform, principal, context, tool_name, arguments, result, question, previous_question):
+    """Read the same single-order preview used by the portal before checkout."""
     if (not result.get("ok") or not context or context.is_global_view
             or not context.active_profile_id or not principal.umc_token
+            or principal.profile_id != context.active_profile_id
             or tool_name not in {"umc.applications", "umc.application_detail", "umc.application_payment_detail"}):
         return None
-    found = None
-    if tool_name == "umc.applications":
-        try:
-            found = _application_list_match(result["result"], question, previous_question)
-        except (KeyError, TypeError, ValueError):
-            return None
-        if not found:
-            return None
-    application_id = _id((found.get("applicationId") or found.get("id")) if found else arguments.get("applicationId"))
-    if application_id is None:
-        return None
-
-    async def read(method, path, parameters=None):
-        return _data(await platform.invoke_swagger_tool(
-            method, path, parameters, umc_token=principal.umc_token, request_id=principal.request_id))
-
-    async def quote():
-        detail = (_data(result["result"]) if tool_name == "umc.application_detail" else
-                  await read("GET", "/api/MyRequest/ApplicationDetail/{applicationId}", {"applicationId": application_id}))
-        if (str(detail.get("applicationStatusId")) != "103"
-                and str(detail.get("statusEn") or "").strip().casefold() != "pending payment"):
-            return None
-        if (_id(detail.get("applicationId")) != application_id
-                or found and detail.get("applicationNumber") != found.get("applicationNumber")):
-            raise ValueError("payment_application_unbound")
-        if detail.get("profileId") is not None and str(detail["profileId"]) != context.active_profile_id:
-            raise ValueError("payment_profile_mismatch")
-        reference = str(detail.get("applicationNumber") or "").strip()
-        if not reference:
-            raise ValueError("payment_reference_missing")
-        evidence = {"applicationNumber": reference, "applicationStatus": "Pending Payment",
-                    "payableStatus": "unconfirmed"}
-        try:
-            order = (_data(result["result"]) if tool_name == "umc.application_payment_detail" else
-                     await read("GET", "/api/payment-center/service-applications/{applicationId}/payment",
-                                {"applicationId": application_id}))
-            if order.get("applicationId") is not None and _id(order["applicationId"]) != application_id:
-                raise ValueError("payment_order_unbound")
-            amount = _amount(order.get("amount"))
-            currency = str(order.get("currencyCode") or detail.get("currencyCode") or "").strip().upper()
-            if not re.fullmatch(r"[A-Z]{3}", currency):
-                raise ValueError("payment_currency_unavailable")
-            evidence.update(baseOrderAmount=str(amount), currencyCode=currency)
-            service_code = str(detail.get("code") or detail.get("serviceCode") or "").strip()
-            if not service_code:
-                raise ValueError("payment_service_code_unavailable")
-            rules = settings.application_payable_penalty_service_ids
-            surcharge = Decimal(0)
-            if service_code in rules:
-                source_id = _id(detail.get("sourceApplicationId"))
-                if source_id is None:
-                    raise ValueError("payment_lifecycle_source_missing")
-                parameters = {"sourceApplicationId": source_id, "targetServiceCode": service_code}
-                if detail.get("licensePermitNo"):
-                    parameters["licensePermitNo"] = detail["licensePermitNo"]
-                lifecycle = await read("GET", "/api/MyRequest/ApplicationLifecycleActivities/{sourceApplicationId}", parameters)
-                link = lifecycle.get("penaltyFor") or {}
-                ref_type, ref_id = link.get("penaltyReferenceType"), link.get("penaltyReferenceId")
-                root_id = _id(lifecycle.get("rootApplicationId"))
-                if not ref_type or not ref_id or root_id is None:
-                    raise ValueError("payment_penalty_reference_missing")
-                service_id = rules[service_code]
-                evaluation = await read("POST", "/api/customer-engines/penalty/evaluate", {
-                    "serviceId": service_id, "applicationId": root_id, "applicationNo": reference,
-                    "penaltyScenarioCode": settings.application_payable_penalty_scenario,
-                    "enginePayload": {"serviceId": service_id, "referenceType": ref_type, "referenceId": ref_id,
-                                      "correlationId": f"dsh-preview-{uuid4().hex}"},
-                })
-                surcharge = _amount(evaluation.get("totalAmount"))
-            return {**evidence, "payableStatus": "confirmed", "pendingPaymentSurcharge": str(surcharge),
-                    "totalPayable": str(amount + surcharge)}
-        except (httpx.HTTPError, InvalidOperation, ValueError, TypeError, KeyError) as exc:
-            logger.info("application_payment_quote_unconfirmed request_id=%s failure=%s",
-                        principal.request_id, exc if isinstance(exc, ValueError) and str(exc).startswith("payment_") else type(exc).__name__)
-            return evidence
 
     try:
-        return await asyncio.wait_for(quote(), timeout=12)
-    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError) as exc:
-        logger.info("application_payment_quote_unavailable request_id=%s failure=%s", principal.request_id, type(exc).__name__)
-        return {"payableStatus": "unconfirmed"}
+        record = (_application_list_match(result["result"], question, previous_question)
+                  if tool_name == "umc.applications" else _data(result["result"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not record:
+        return None
+
+    record_id = _id(record.get("applicationId"))
+    if record_id is None and tool_name != "umc.application_payment_detail":
+        record_id = _id(record.get("id"))
+    selected_id = record_id if tool_name == "umc.applications" else _id(arguments.get("applicationId"))
+    if selected_id is None or (record_id is not None and record_id != selected_id):
+        return None
+    if record.get("profileId") is not None and str(record["profileId"]) != principal.profile_id:
+        return None
+    status = str(record.get("applicationStatusNameEn") or record.get("statusEn") or "").strip()
+    if tool_name != "umc.application_payment_detail" and status.casefold() != "pending payment":
+        return None
+
+    reference = str(record.get("applicationNumber") or "").strip()
+    evidence = {"applicationNumber": reference, "payableStatus": "unconfirmed"}
+    if status.casefold() == "pending payment":
+        evidence["applicationStatus"] = status
+    amount = record.get("amount") if tool_name == "umc.application_payment_detail" else record.get("orderAmount")
+    currency = str(record.get("currencyCode") or "").upper()
+    if amount is not None and re.fullmatch(r"[A-Z]{3}", currency):
+        try:
+            evidence.update(baseOrderAmount=str(_amount(amount)), currencyCode=currency)
+        except (InvalidOperation, ValueError):
+            pass
+
+    try:
+        preview = _data(await asyncio.wait_for(platform.invoke_swagger_tool(
+            "POST", PAYMENT_PREVIEW, {"applicationIds": [selected_id]},
+            umc_token=principal.umc_token, request_id=principal.request_id,
+        ), timeout=12))
+        ids = preview.get("applicationIds")
+        if (not isinstance(ids, list) or [_id(item) for item in ids] != [selected_id]
+                or str(preview.get("profileId")) != principal.profile_id):
+            raise ValueError("payment_preview_unbound")
+        if preview.get("canPayNow") is not True:
+            return evidence
+        currency = str(preview.get("currencyCode") or "").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError("payment_preview_currency_missing")
+        return {**evidence, "applicationStatus": "Pending Payment", "payableStatus": "confirmed",
+                "currencyCode": currency, "totalPayable": str(_amount(preview.get("totalAmount")))}
+    except (TimeoutError, httpx.HTTPError, InvalidOperation, TypeError, ValueError) as exc:
+        logger.info("application_payment_quote_unavailable request_id=%s failure=%s",
+                    principal.request_id, type(exc).__name__)
+        return evidence
+
+
+def application_payable_reply(question, evidence, language):
+    if (not evidence.get("applicationNumber") or not evidence.get("applicationStatus")
+            or not _PAYMENT_QUERY.search(question) or _RELATED_PAYMENT_TASK.search(question)):
+        return None
+    ar = language == "ar"
+    reference = evidence["applicationNumber"]
+    if evidence.get("payableStatus") == "confirmed":
+        amount = evidence["totalPayable"]
+        currency = evidence["currencyCode"]
+        amount_text = (f"المبلغ الإجمالي المستحق وفق معاينة الدفع: **{amount} {currency}**."
+                       if ar else f"Total payable in the portal preview: **{currency} {amount}**.")
+    elif evidence.get("baseOrderAmount") is not None:
+        amount = evidence["baseOrderAmount"]
+        currency = evidence["currencyCode"]
+        amount_text = (f"المبلغ الأساسي: **{amount} {currency}**. تعذر التحقق من الإجمالي المستحق."
+                       if ar else f"Base order amount: **{currency} {amount}**. The final payable total could not be confirmed.")
+    else:
+        amount_text = ("تعذر التحقق من إجمالي المبلغ المستحق." if ar else
+                       "The payable total could not be confirmed.")
+    if ar:
+        return (f"الطلب **{reference}** بحالة **بانتظار الدفع**. {amount_text} "
+                "افتح الطلب في [طلباتي](/my-requests) واختر «إجراء الدفع». لم يبدأ أي دفع.")
+    return (f"Application **{reference}** is **Pending Payment**. {amount_text} "
+            "Open it in [My Requests](/my-requests) and choose **Make Payment**. No payment was initiated.")

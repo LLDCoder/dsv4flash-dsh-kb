@@ -20,6 +20,34 @@ def normalize_record_text(value: str) -> str:
     return " ".join(text.split())
 
 
+_OWN_LATEST_APPLICATION = re.compile(
+    r"(?:what is |show (?:me )?|which is )?(?:my )?(?:latest|most recent(?:ly submitted)?) "
+    r"(?:application|request)(?: (?:i submitted|i filed))?"
+    r" (?:in|under|for) (?:my|the) (?:(?:current|selected|active) )?profile"
+    r"|(?:ما (?:هو )?|اعرض |ارني |اظهر |استعرض )?(?:احدث|اخر) (?:طلب|طلبي)"
+    r"(?: (?:قدمته|ارسلته))? (?:في|ضمن) (?:ملفي|الملف) (?:المحدد|الحالي|النشط)"
+)
+
+
+def is_own_latest_application(content: str) -> bool:
+    """Match a read of the latest application in the active Profile only."""
+    return bool(_OWN_LATEST_APPLICATION.fullmatch(normalize_record_text(content).strip(" .؟?!")))
+
+
+_APPLICATION_REFERENCE = re.compile(
+    r"(?:what is the current status and next action for |show the status and available actions for )"
+    r"(?P<english>[a-z]{1,8}(?:-\d{1,16}){2,5})"
+    r"|(?:ما حاله الطلب (?P<status>[a-z]{1,8}(?:-\d{1,16}){2,5}) (?:حاليا[،,]? )?"
+    r"وما الاجراء التالي المطلوب|اعرض حاله الطلب (?:الملغي )?"
+    r"(?P<actions>[a-z]{1,8}(?:-\d{1,16}){2,5}) والاجراءات المتاحه بشانه)"
+)
+
+
+def application_status_reference(content: str) -> str | None:
+    """Recognize an exact reference without accepting any owner selector."""
+    match = _APPLICATION_REFERENCE.fullmatch(normalize_record_text(content).strip(" .؟?!"))
+    return next(value.upper() for value in match.groups() if value) if match else None
+
 AR_RECORD_NOUNS = {
     "طلب": "applications", "طلبات": "applications",
     "استرداد": "refunds", "استرجاع": "refunds",
@@ -39,6 +67,7 @@ QUERY_WORDS = frozenset({
     "عرض", "اعرض", "ارني", "اظهر", "استعرض", "ابحث", "استعلم", "قائمه", "حاله", "تقدم", "احدث",
 })
 SELF_WORDS = frozenset({"my", "mine", "our", "ours", "لي", "حسابي", "ملفي", "لدي", "لدينا"})
+VIOLATION_REFERENCE = re.compile(r"\bVN-[0-9]{4}-[0-9]{1,24}\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -49,6 +78,10 @@ class CustomerRecordIntent:
 
 
 def customer_record_intent(content: str, context: ProfileContext | None = None) -> CustomerRecordIntent:
+    if is_own_latest_application(content) or application_status_reference(content):
+        # The closed grammar admits only the active Profile. In Arabic the
+        # relative verb after the record noun is not an owner's name.
+        return CustomerRecordIntent(frozenset({"applications"}), True, False)
     text = normalize_record_text(content)
     words = re.findall(r"[\w]+", text)
     categories: set[str] = set()
@@ -83,7 +116,14 @@ def customer_record_intent(content: str, context: ProfileContext | None = None) 
     for target in requested_profile_candidates(content, context):
         for profile_name in (target.name, *target.aliases):
             name = normalize_record_text(profile_name)
-            owner_text = re.sub(r"(?<!\w)" + re.escape(name) + r"(?!\w)", " ", owner_text)
+            if not name:
+                continue
+            # Retire the grammatical label together with a matched inventory
+            # name. Unrecognized names and other selectors remain in the text.
+            owner_text = re.sub(
+                r"(?<!\w)(?P<label>(?<=طلبات )الملف )?" + re.escape(name) + r"(?!\w)",
+                lambda match: "في " if match.group("label") else " ", owner_text,
+            )
     # Account handles/email addresses are owners, not first-person pronouns.
     # Immutable application references (ML-...) do not match this grammar.
     # Sentence punctuation is not part of the authorization boundary. Dots
@@ -99,7 +139,7 @@ def customer_record_intent(content: str, context: ProfileContext | None = None) 
     non_owners = SELF_WORDS | QUERY_WORDS | frozenset(EN_RECORD_NOUNS) | frozenset(AR_RECORD_NOUNS) | {
         "and", "in", "the", "a", "this", "current", "selected", "to", "all", "جميع", "كل", "لحسابي", "حسابنا", "و", "والغرامات", "والمهام", "المعلقه", "الشخصي", "الحالي", "المحدد",
         "في", "من", "ضمن", "تحت", "هذا", "هذه", "الرسوم", "رسوم", "المبالغ", "مبالغ",
-        "وتفاصيله", "وتفاصيلها", "وتفاصيلهم",
+        "وتفاصيله", "وتفاصيلها", "وتفاصيلهم", "وارقامها", "وارقامهم", "وارقامه", "الاولي", "الاول", "المختار", "الفردي", "المرتبط", "المرتبطه", "جديد",
     }
     for pattern in owner_patterns:
         for match in re.finditer(pattern, owner_text):
@@ -111,6 +151,11 @@ def customer_record_intent(content: str, context: ProfileContext | None = None) 
             groups = match.groupdict()
             if "explicit_owner" in groups and not groups["explicit_owner"] and (
                 candidate.isdecimal() or candidate in {"نفسه", "نفسها", "ذاته", "ذاتها"}
+                or ("fines" in categories and VIOLATION_REFERENCE.fullmatch(candidate))
+                or re.fullmatch(r"(?:hc|ml|mc|fm|re)-\d+(?:-\d+){2,4}(?:_\d+)?", candidate)
+                or candidate in {"الظاهره", "المتاحه", "المعروضه", "المطلوبه"}
+                or (candidate == "تم" and re.match(r"\s+التحقق\b", owner_text[match.end():]))
+                or (candidate in {"قبل", "بعد"} and re.match(r"\s+ان\b", owner_text[match.end():]))
             ):
                 # A document number or reflexive after the noun refers to the
                 # record itself. Explicit owner grammar still applies.

@@ -22,22 +22,37 @@ from .platform import PlatformGatewayClient
 from .principal import Principal
 from .answer_stream import AnswerStream, incomplete_stream_notice, cancelled_stream_notice
 from .customer_answer_stream import customer_generated_answer
-from .customer_record_intent import customer_record_intent
+from .customer_exact_fields import application_update, application_update_reference, passport_validity, passport_validity_request
+from .customer_record_intent import application_status_reference, customer_record_intent, is_own_latest_application
+from .customer_portal_read import (
+    document_reply, guidance_reply, individual_review_reply, inventory_reply, portal_read_request, renewal_request,
+)
 from .customer_record_listing import (
-    LIST_REQUESTS, REFUND_STATUSES_TOOL, isbn_lookup_answer, record_list_answer, record_list_query, record_list_scope_text, successful_data,
+    LIST_REQUESTS, REFUND_STATUSES_TOOL, VIOLATION_STATUSES_PATH, bound_record_answer, isbn_lookup_answer,
+    oldest_fine_reference, pending_fine_pages, pending_payment_status, record_list_answer, record_list_query,
+    record_list_scope_text, successful_data,
+    general_refund_policy, scoped_followup_answer, scoped_list_followup,
 )
 from .service_fees import CustomerServiceFeeClient, is_public_service_fee_query, fee_answer
-from .application_listing import application_list_answer, application_page_arguments, is_basic_application_list, ordered_application_result
-from .application_payable import read_application_payable
+from .application_listing import (
+    application_action_followup, application_list_answer, application_page_arguments, application_statistics, is_basic_application_list,
+    latest_application_answer, latest_application_followup, ordered_application_result, requires_selected_application_view,
+)
+from .selected_profile_reads import PROFILE_TOOLS, catalogue_answer, current_profile_read, profile_status_answer, selected_profile_question
+from .application_payable import PAYMENT_PREVIEW, application_payable_reply, read_application_payable
 from .establishment_review import establishment_reply, establishment_request, read_establishment_reviews
 from .refund_application import REFUND, read_refund_application, refund_application_query
-from .fine_lookup import fine_query, fine_reply, read_fine
+from .fine_lookup import VIOLATION_DETAIL, fine_query, fine_reply, read_fine
+from .handoff import requested_response_language
 from .enquiry_lookup import (
-    linked_application_reply, enquiry_query, enquiry_reply, is_general_enquiry_policy,
+    linked_application_reply, enquiry_query, enquiry_reply, first_complaint, is_general_enquiry_policy,
     read_enquiry, read_enquiry_application,
 )
 from .issued_license_lookup import issued_license_query, issued_license_reply, read_issued_license
-from .payment_transaction_read import read_transaction, transaction_reply, transaction_request
+from .payment_transaction_read import (
+    REFUND_ELIGIBILITY, TRANSACTIONS, latest_completed_payment_reply, read_latest_completed_payment,
+    read_transaction, read_transaction_comparison, transaction_comparison_reply, transaction_refund_amount_reply, transaction_reply, transaction_request,
+)
 from .portal_navigation import continuation_route, navigation_answer
 from .profile_scope import ProfileContext, profile_context_from_payload, profile_scope_for_definition, requested_profile, requested_profile_candidates, requires_profile_switch
 from .response_safety import contains_unexpected_response_script, is_internal_tool_protocol
@@ -187,6 +202,16 @@ class DSHService:
                     else f"You are currently using {profile_context.active_profile_name or 'the current profile'}. This request needs the {kind_label} {requested.name}. Switch to that authorized profile to continue."
                 ),
             }
+        if profile_context and profile_context.is_global_view and renewal_request(content):
+            return {
+                "code": "profile_selection_required",
+                "profileAction": {"type": "open_profile_menu", "code": "profile_selection_required"},
+                "content": (
+                    "اختر ملفًا مخوّلًا من قائمة الملفات أولًا، ثم افتح [التراخيص والتصاريح](/permits-license) لمراجعة خيارات الترخيص. يمكنني التحقق من الخيارات المتاحة، ولا أستطيع تجديد الرخصة نيابةً عنك."
+                    if response_language == "ar" else
+                    "Choose an authorized Profile first, then open [Licenses & Permits](/permits-license) to check the licence options. I can check available options, but I cannot renew a licence for you."
+                ),
+            }
         if not allow_global_application_list and DSHService.is_global_profile_record_request(content, profile_context):
             return {
                 "code": "profile_selection_required",
@@ -284,7 +309,7 @@ class DSHService:
         subsequent turns and tool calls.
         """
 
-        restart_only = {"database_url", "redis_url", "mcp_server_url"}
+        restart_only = {"database_url", "redis_url"}
         numeric = {
             "llm_timeout_seconds": float,
             "knowledge_timeout_seconds": float,
@@ -339,8 +364,6 @@ class DSHService:
 
         # Keep the already-instantiated gateway clients aligned with the
         # effective config. They all read these attributes for the next call.
-        from mcp_server.settings import publish_gateway_settings
-        publish_gateway_settings(self.settings)
         self.llm.settings = self.settings
         knowledge = self.tool_gateway.knowledge
         knowledge.base_url = self.settings.knowledge_gateway_url.rstrip("/")
@@ -906,7 +929,10 @@ class DSHService:
     def writer_lock_for(self, conversation_id: str) -> asyncio.Lock:
         return self._writer_locks.setdefault(conversation_id, asyncio.Lock())
 
-    async def create_conversation(self, db: AsyncSession, principal: Principal, workspace: str, skill_profile: str, runtime_profile: str) -> Conversation:
+    async def create_conversation(
+        self, db: AsyncSession, principal: Principal, workspace: str, skill_profile: str,
+        runtime_profile: str, *, commit: bool = True,
+    ) -> Conversation:
         conversation = Conversation(
             conversation_id=f"conv_{uuid4().hex[:20]}",
             tenant_id=principal.tenant_id,
@@ -921,8 +947,9 @@ class DSHService:
             last_activity_at=datetime.now(timezone.utc),
         )
         db.add(conversation)
-        await db.commit()
-        await db.refresh(conversation)
+        if commit:
+            await db.commit()
+            await db.refresh(conversation)
         return conversation
 
     async def get_owned_conversation(self, db: AsyncSession, principal: Principal, conversation_id: str) -> Conversation:
@@ -1288,10 +1315,13 @@ class DSHService:
 
     async def read_customer_record_list(
         self, db: AsyncSession, conversation: Conversation, principal: Principal,
-        profile_context: ProfileContext, query: tuple[str, int], language: str,
+        profile_context: ProfileContext, query: tuple[str, int] | tuple[str, int, str | tuple[str, str | None]],
+        language: str,
     ) -> str:
-        kind, limit = query
+        kind, limit, *followup = query
         tool_name, arguments = LIST_REQUESTS[kind]
+        mode = followup[0] if followup else None
+        bound = isinstance(mode, tuple)
         await self.append_event(db, conversation, "skill.route", {
             "skillId": kind, "category": "data_query", "mode": "answer",
             "toolName": tool_name, "requestId": principal.request_id,
@@ -1325,25 +1355,142 @@ class DSHService:
             await self.append_event(db, conversation, "tool.result", {
                 "toolName": name, "ok": data is not None, "requestId": principal.request_id,
             })
+            if kind in {"pending_fines", "refunds"}:
+                await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                    "requestId": principal.request_id, "kind": kind, "method": "GET",
+                    "endpoint": row.http_path, "outcome": "verified" if data is not None else "unavailable",
+                    "http": result.get("status"),
+                })
             return data
 
-        data = await read(tool_name, arguments)
-        statuses = await read(REFUND_STATUSES_TOOL, {}) if kind == "refunds" and isinstance(data, dict) and data.get("items") else None
+        if kind == "pending_fines":
+            data = None
+            if self.settings.external_tools_enabled:
+                endpoint = VIOLATION_STATUSES_PATH
+                try:
+                    lookup = await asyncio.wait_for(
+                        self.tool_gateway.platform.invoke_swagger_tool(
+                            "GET", VIOLATION_STATUSES_PATH, umc_token=principal.umc_token,
+                            request_id=principal.request_id,
+                        ),
+                        timeout=10,
+                    )
+                    status = pending_payment_status(successful_data({"ok": True, "result": lookup}))
+                    await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                        "requestId": principal.request_id, "kind": kind, "method": "GET",
+                        "endpoint": VIOLATION_STATUSES_PATH, "http": 200,
+                        "outcome": "verified" if status is not None else "status_unverified",
+                    })
+                    if status is not None:
+                        endpoint = "/api/Appeal/Violations"
+
+                        async def read_page(params):
+                            return await read(tool_name, params)
+
+                        data = await asyncio.wait_for(
+                            pending_fine_pages(read_page, arguments, status, profile_context), timeout=20,
+                        )
+                except (asyncio.TimeoutError, httpx.HTTPError) as exc:
+                    await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                        "requestId": principal.request_id, "kind": kind, "method": "GET",
+                        "endpoint": endpoint,
+                        "outcome": "unavailable:" + type(exc).__name__,
+                    })
+        else:
+            if kind == "refunds" and bound and mode[1] is not None:
+                arguments = {**arguments, "applicationNumber": mode[1]}
+            data = await read(tool_name, arguments)
+        statuses = await read(REFUND_STATUSES_TOOL, {}) if (
+            kind == "refunds" and isinstance(data, dict) and isinstance(data.get("items"), list) and data["items"]
+        ) else None
         answer = record_list_answer(kind, data, statuses, limit, language, profile_context)
-        if answer and kind == "refunds" and not profile_context.is_global_view and principal.profile_id == profile_context.active_profile_id:
-            references = [
-                row["applicationNumber"] for row in data.get("items", [])[:limit]
-                if REFUND.fullmatch(str(row.get("applicationNumber") or ""))
-                and (row.get("profileId") is None or str(row["profileId"]) == principal.profile_id)
-            ]
-            await self.append_event(db, conversation, "refund.list.binding", {
-                "profileId": principal.profile_id, "references": references,
-                "requestId": principal.request_id,
-            })
+        if answer and not bound and not profile_context.is_global_view and principal.profile_id == profile_context.active_profile_id:
+            binding = {
+                'profileId':principal.profile_id, 'kind':kind, 'requestId':principal.request_id,
+            }
+            if kind == "pending_fines":
+                binding["oldest"] = oldest_fine_reference(data["items"])
+            elif kind == "refunds":
+                shown = [row["applicationNumber"] for row in data["items"][:limit]]
+                # Preserve displayed positions. Do not drop a row and shift an
+                # ordinal, or pass arbitrary upstream text into a query filter.
+                if len(set(shown)) == len(shown) and all(
+                    re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,99}", value) for value in shown
+                ):
+                    binding["references"] = shown
+                await self.append_event(db, conversation, "refund.list.binding", {
+                    "profileId": principal.profile_id, "references": [value for value in shown if REFUND.fullmatch(value)],
+                    "requestId": principal.request_id,
+                })
+            await self.append_event(db, conversation, 'record.list.binding', binding)
+        if mode and answer:
+            if bound:
+                return bound_record_answer(kind, mode, data, statuses, language)
+            return scoped_followup_answer(kind, mode, data, statuses, language)
         return answer or (
             "تعذر جلب هذه السجلات من البوابة حالياً. يرجى المحاولة مرة أخرى."
             if language == "ar" else "I couldn’t retrieve these records from the portal right now. Please try again."
         )
+
+    async def read_customer_portal_intent(self, db, conversation, principal, profile_context, kind, language):
+        """Execute fixed read operations selected by intent, scoped to the live principal."""
+        platform = self.tool_gateway.platform
+        arguments = {"umc_token": principal.umc_token, "request_id": principal.request_id}
+        ar = language == "ar"
+        request = principal.request_id
+
+        async def evidence(method, endpoint, outcome):
+            await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                "requestId": request, "kind": kind, "method": method, "endpoint": endpoint, "outcome": outcome,
+            })
+
+        answer = guidance_reply(kind, language)
+        if answer:
+            await evidence(None, None, "portal_guidance")
+        elif not self.settings.external_tools_enabled:
+            return "تعذر التحقق من البيانات في البوابة." if ar else "I couldn’t verify the portal data."
+        else:
+            selected = profile_context and not profile_context.is_global_view and profile_context.active_profile_id == principal.profile_id
+            if kind != "profile_inventory" and not selected:
+                return ("اختر الملف المخوّل في البوابة أولًا لقراءة هذه البيانات." if ar else
+                        "Choose the authorized Profile in the portal first to read these records.")
+            try:
+                if kind == "profile_inventory":
+                    payload = await asyncio.wait_for(platform.profile_inventory(**arguments), timeout=20)
+                    answer = inventory_reply(payload, language)
+                    await evidence("POST", payload["source"], "verified")
+                elif kind == "individual_review":
+                    payload = await asyncio.wait_for(platform.profile_summary(**arguments), timeout=20)
+                    answer = individual_review_reply(payload, language)
+                    source = payload.get("sources", {})
+                    if source.get("currentIdentity") == "ok":
+                        await evidence("POST", "/api/User/GetUserInfo", "verified")
+                    if source.get("individualProfile") == "ok":
+                        await evidence("GET", "/api/User/GetUserIndividual", "verified")
+                elif kind in {"establishment_documents", "document_expiry_order"}:
+                    payload = await asyncio.wait_for(platform.establishment_documents(**arguments), timeout=20)
+                    answer = document_reply(payload, kind, language)
+                    await evidence("GET", payload["source"], "verified" if payload["documents"] else "no_dates")
+                elif kind == "refund_activity":
+                    answer = await self.read_customer_record_list(
+                        db, conversation, principal, profile_context, ("refunds", 20), language,
+                    )
+                    try:
+                        payment = await asyncio.wait_for(read_latest_completed_payment(platform, principal), timeout=20)
+                        answer += "\n\n" + latest_completed_payment_reply(payment, language)
+                        await evidence("GET", TRANSACTIONS, "verified" if payment else "no_completed_payments")
+                    except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError) as exc:
+                        await evidence("GET", TRANSACTIONS, "unavailable:" + type(exc).__name__)
+                        answer += ("\n\nتعذر التحقق من أحدث دفعة مكتملة. راجع [المدفوعات](/payments)."
+                                   if ar else "\n\nI couldn’t verify the latest completed payment. Check [Payments](/payments).")
+            except (asyncio.TimeoutError, httpx.HTTPError, KeyError, PermissionError, TypeError, ValueError) as exc:
+                await evidence(None, None, "unavailable:" + type(exc).__name__)
+                return ("تعذر التحقق من هذه البيانات. راجع [حسابي](/my-account) في البوابة."
+                        if ar else "I couldn’t verify these details. Check [My Account](/my-account) in the portal.")
+        await self.append_event(db, conversation, "customer.portal.read.binding", {
+            "requestId": request, "profileId": principal.profile_id, "userId": principal.user_id, "kind": kind,
+        })
+        return answer
 
     async def _run_turn(self, principal: Principal, conversation_id: str, profile_context: ProfileContext | None = None) -> None:
         if not hasattr(self, "_answer_streams"):
@@ -1359,7 +1506,13 @@ class DSHService:
                     latest_content = latest_user.event_json.get("content", "") if latest_user else ""
                     raw_attachment = latest_user.event_json.get("attachment") if latest_user else None
                     latest_attachment = raw_attachment if isinstance(raw_attachment, dict) else None
-                    response_language = self.profile_question_language(latest_content, profile_context)
+                    establishment = (
+                        establishment_request(latest_content, history, principal.user_id)
+                        if not latest_attachment and principal.umc_token and profile_context and self.settings.external_tools_enabled else None
+                    )
+                    first_word = re.search(r"[^\W\d_]", latest_content) if establishment else None
+                    leading_language = ("ar" if re.match(r"[\u0600-\u06ff]", first_word[0]) else "en") if first_word else None
+                    response_language = requested_response_language() or leading_language or self.profile_question_language(latest_content, profile_context)
 
                     async def publish_block(payload: dict) -> dict:
                         return await self.publish_stream_event(conversation, "assistant.chunk", {
@@ -1377,6 +1530,20 @@ class DSHService:
                         response_language,
                         request_id=principal.request_id,
                     )
+                    authenticated_text = not latest_attachment and bool(principal.umc_token) and profile_context is not None
+                    allowed_live_read = bool(authenticated_text and self.settings.external_tools_enabled and not profile_context.is_global_view
+                                             and principal.profile_id and principal.profile_id == profile_context.active_profile_id)
+                    update_reference = application_update_reference(latest_content) if allowed_live_read else None
+                    passport_read = allowed_live_read and not self.is_profile_sensitive_data_request(latest_content) and passport_validity_request(
+                        latest_content, history, principal.profile_id,
+                    )
+                    statistics = authenticated_text and application_statistics(latest_content, history, principal.profile_id)
+                    profile_question = selected_profile_question(latest_content) if authenticated_text else None
+                    portal_read = (
+                        portal_read_request(latest_content, history, principal)
+                        if not latest_attachment and principal.umc_token and not self.is_profile_sensitive_data_request(latest_content)
+                        else None
+                    )
                     basic_application_list = (
                         not latest_attachment
                         and bool(principal.umc_token)
@@ -1384,20 +1551,44 @@ class DSHService:
                     )
                     global_application_list = (
                         basic_application_list
+                        and not requires_selected_application_view(latest_content)
                         and principal.profile_id == "0"
                         and bool(profile_context and profile_context.is_global_view)
                     )
                     customer_list = (
-                        record_list_query(latest_content, profile_context)
+                        (scoped_list_followup(latest_content, history, principal.profile_id)
+                         or record_list_query(latest_content, profile_context))
                         if not latest_attachment and principal.umc_token and profile_context
                         and principal.profile_id and principal.profile_id == profile_context.active_profile_id
                         else None
                     )
+                    guard_content = latest_content
+                    if statistics or profile_question:
+                        # These closed expressions only name the active Profile.
+                        guard_content = "Show my applications"
+                    elif customer_list:
+                        if customer_list[0] == "pending_fines":
+                            # The bounded grammar accepts no account selector.
+                            guard_content = "Show my fines"
+                        elif len(customer_list) == 3:
+                            guard_content = "Show my " + customer_list[0]
+                        elif customer_list[0] == "refunds" and not requested_profile_candidates(
+                            latest_content, profile_context,
+                        ):
+                            # This list grammar only admits owned or current-profile
+                            # reads when no authorized named selector was parsed.
+                            guard_content = "Show my refunds"
+                        else:
+                            guard_content = record_list_scope_text(latest_content)
                     scope_guard = self.profile_scope_guard(
-                        record_list_scope_text(latest_content) if customer_list else latest_content,
-                        response_language, profile_context,
-                        allow_global_application_list=global_application_list or bool(customer_list and principal.profile_id == "0"),
+                        guard_content, response_language, profile_context,
+                        allow_global_application_list=global_application_list or bool(
+                            customer_list and len(customer_list) == 2 and principal.profile_id == "0"
+                        ),
                     )
+                    if establishment and scope_guard and scope_guard["code"] in {"profile_switch_required", "profile_selection_required"}:
+                        # Account-level review status is read from the signed-in account inventory.
+                        scope_guard = None
                     if scope_guard:
                         await self.append_audit(
                             db,
@@ -1465,28 +1656,68 @@ class DSHService:
                         and principal.profile_id and principal.profile_id == profile_context.active_profile_id
                         else None
                     )
-                    establishment = (
-                        establishment_request(latest_content, history, principal.user_id)
-                        if not latest_attachment and principal.umc_token and self.settings.external_tools_enabled
-                        else None
-                    )
-                    if establishment or refund_application or fine or enquiry or license_query or payment_query or customer_list or (is_public_service_fee_query(latest_content) and not latest_attachment):
-                        if payment_query:
+                    if update_reference or passport_read or portal_read or establishment or refund_application or fine or enquiry or license_query or payment_query or customer_list or (is_public_service_fee_query(latest_content) and not latest_attachment):
+                        if customer_list and customer_list[0] in {"pending_fines", "refunds"}:
+                            direct_content = await self.read_customer_record_list(
+                                db, conversation, principal, profile_context, customer_list, response_language,
+                            )
+                        elif update_reference or passport_read:
+                            reader = (application_update(self.tool_gateway.platform, principal, update_reference, response_language)
+                                      if update_reference else passport_validity(self.tool_gateway.platform, principal, response_language))
+                            try:
+                                direct_content = await asyncio.wait_for(reader, timeout=20)
+                                if passport_read:
+                                    await self.append_event(db, conversation, "customer.passport.binding", {
+                                        "profileId": principal.profile_id, "requestId": principal.request_id,
+                                    })
+                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError):
+                                direct_content = ("تعذر التحقق من الحقول المطلوبة من البوابة." if response_language == "ar" else
+                                                  "I could not verify those fields in the portal for the selected Profile.")
+                        elif portal_read and not establishment:
+                            direct_content = await self.read_customer_portal_intent(
+                                db, conversation, principal, profile_context, portal_read, response_language,
+                            )
+                        elif payment_query:
                             await self.append_event(db, conversation, "skill.route", {
                                 "skillId": "payment_transaction_history", "category": "data_query",
                                 "mode": "answer", "requestId": principal.request_id,
                             })
                             try:
-                                verified_payment = await asyncio.wait_for(
-                                    read_transaction(self.tool_gateway.platform, principal, payment_query), timeout=20,
-                                )
-                                direct_content = transaction_reply(verified_payment, response_language)
-                                if verified_payment is not None:
-                                    await self.append_event(db, conversation, "payment.transaction.binding", {
-                                        "profileId": principal.profile_id,
-                                        "transactionNo": verified_payment[0]["transactionNo"],
-                                        "requestId": principal.request_id,
+                                if payment_query[0] in {"compare", "compare_eligibility"}:
+                                    comparison = await asyncio.wait_for(
+                                        read_transaction_comparison(self.tool_gateway.platform, principal, payment_query), timeout=20,
+                                    )
+                                    direct_content, verified_numbers = transaction_comparison_reply(
+                                        payment_query, comparison, response_language,
+                                    )
+                                    if len(verified_numbers) == len(payment_query[1]):
+                                        await self.append_event(db, conversation, "payment.transaction.binding", {
+                                            "profileId": principal.profile_id, "transactionNos": verified_numbers,
+                                            "requestId": principal.request_id,
+                                        })
+                                    await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                        "requestId": principal.request_id, "kind": "payment_comparison", "method": "GET",
+                                        "endpoint": TRANSACTIONS,
+                                        "outcome": "verified" if comparison[1] else "shared_reference_unconfirmed",
                                     })
+                                    if payment_query[0] == "compare_eligibility" and comparison[1]:
+                                        await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                            "requestId": principal.request_id, "kind": "refund_eligibility", "method": "POST",
+                                            "endpoint": REFUND_ELIGIBILITY,
+                                            "outcome": "verified" if comparison[2] is not None else "unavailable",
+                                        })
+                                else:
+                                    verified_payment = await asyncio.wait_for(
+                                        read_transaction(self.tool_gateway.platform, principal, payment_query), timeout=20,
+                                    )
+                                    render_payment = transaction_refund_amount_reply if payment_query[0] == "refund_amount" else transaction_reply
+                                    direct_content = render_payment(verified_payment, response_language)
+                                    if verified_payment is not None:
+                                        await self.append_event(db, conversation, "payment.transaction.binding", {
+                                            "profileId": principal.profile_id,
+                                            "transactionNo": verified_payment[0]["transactionNo"],
+                                            "requestId": principal.request_id,
+                                        })
                             except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, ValueError, TypeError):
                                 direct_content = (
                                     "تعذر التحقق من المعاملة من صفحة المدفوعات للملف المحدد."
@@ -1542,12 +1773,24 @@ class DSHService:
                                     read_fine(self.tool_gateway.platform, principal, fine), timeout=20,
                                 )
                                 direct_content, number = fine_reply(fine_result, fine, response_language)
-                                if number:
+                                first = fine_result[1][0].get("violationNo") if fine[0] == "list" and fine_result[1] else None
+                                if number or first or fine[1]:
                                     await self.append_event(db, conversation, "fine.lookup.binding", {
                                         "profileId": principal.profile_id, "number": number,
+                                        "first": first, "miss": bool(fine[1] and not number),
                                         "requestId": principal.request_id,
                                     })
-                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError):
+                                if fine[1]:
+                                    await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                        "requestId": principal.request_id, "kind": "violation_detail", "method": "GET",
+                                        "endpoint": VIOLATION_DETAIL, "outcome": "verified" if number else "no_exact_match",
+                                    })
+                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError) as exc:
+                                if fine[1]:
+                                    await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                        "requestId": principal.request_id, "kind": "violation_detail", "method": "GET",
+                                        "endpoint": VIOLATION_DETAIL, "outcome": "unavailable:" + type(exc).__name__,
+                                    })
                                 direct_content = (
                                     "تعذر التحقق من المخالفة في الملف المحدد."
                                     if response_language == "ar" else
@@ -1570,13 +1813,25 @@ class DSHService:
                                         read_enquiry(self.tool_gateway.platform, principal, enquiry), timeout=20,
                                     )
                                     direct_content = enquiry_reply(result, response_language, enquiry)
-                                if result[1]:
+                                    path = '/api/Enquiry/Status/Count' if enquiry[0]=='counts' else '/api/Enquiry/List'
+                                    counts = result[0] if enquiry[0]=='counts' else {'total':result[0]}
+                                    await self.append_event(db, conversation,'enquiry.read.verified', {
+                                        'requestId':principal.request_id,'endpoint':path,'http':200,'counts':counts,
+                                    })
+                                if result[1] or enquiry[0] in {'list','list_first_complaint','exact','counts'}:
                                     await self.append_event(db, conversation, "enquiry.lookup.binding", {
                                         "profileId": principal.profile_id, "mode": enquiry[0],
+                                        "category": enquiry[1] if enquiry[0] in {'list', 'list_first_complaint'} else None,
+                                        "firstComplaint": first_complaint(result[1]),
                                         "references": [row["enquiryNumber"] for row in result[1]],
                                         "requestId": principal.request_id,
                                     })
-                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError):
+                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError) as exc:
+                                await self.append_event(db, conversation,'enquiry.read.error',{
+                                    'requestId':principal.request_id,'mode':enquiry[0],
+                                    'http':exc.response.status_code if isinstance(exc,httpx.HTTPStatusError) else None,
+                                    'code':type(exc).__name__,
+                                })
                                 direct_content = (
                                     "تعذر التحقق من الاستفسارات والشكاوى في الملف المحدد."
                                     if response_language == "ar" else
@@ -1589,15 +1844,26 @@ class DSHService:
                             })
                             try:
                                 verified_license = await asyncio.wait_for(
-                                    read_issued_license(self.tool_gateway.platform, principal, license_query), timeout=20,
+                                    read_issued_license(self.tool_gateway.platform, principal, license_query,
+                                                        include_service=bool(re.search(r"\bservice\b|الخدمة|خدمة", latest_content, re.I))),
+                                    timeout=20,
                                 )
                                 direct_content = issued_license_reply(verified_license, license_query, response_language)
-                                if verified_license is not None:
+                                if verified_license is not None and license_query[0]:
                                     await self.append_event(db, conversation, "license.record.binding", {
                                         "profileId": principal.profile_id, "number": license_query[0],
                                         "requestId": principal.request_id,
                                     })
-                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError):
+                                await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                    "requestId": principal.request_id, "kind": "issued_license", "method": "POST",
+                                    "endpoint": "/api/licenses-permits/query",
+                                    "outcome": "verified" if verified_license is not None else "no_exact_match",
+                                })
+                            except (asyncio.TimeoutError, httpx.HTTPError, PermissionError, TypeError, ValueError) as exc:
+                                await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                    "requestId": principal.request_id, "kind": "issued_license", "method": "POST",
+                                    "endpoint": "/api/licenses-permits/query", "outcome": "unavailable:" + type(exc).__name__,
+                                })
                                 direct_content = (
                                     "تعذر التحقق من الترخيص في الملف المحدد."
                                     if response_language == "ar" else
@@ -1652,11 +1918,34 @@ class DSHService:
                     # Published Skill workflow is authoritative for deterministic
                     # routing. Built-in definitions are only a cold-start fallback.
                     route_catalog = await self.skill_catalog.load(db)
+                    scoped_skill, scoped_tool, scoped_arguments = None, None, {}
+                    latest_reference, application_mode = None, None
+                    if (not latest_attachment and principal.umc_token and profile_context
+                            and principal.profile_id and principal.profile_id == profile_context.active_profile_id
+                            and not profile_context.is_global_view):
+                        explicit_reference = application_status_reference(latest_content)
+                        if explicit_reference:
+                            latest_reference, application_mode = explicit_reference, "actions"
+                        elif is_own_latest_application(latest_content):
+                            latest_reference = ""
+                        else:
+                            latest_reference = latest_application_followup(latest_content, history, principal.profile_id)
+                            if latest_reference:
+                                application_mode = application_action_followup(latest_content)
+                        if latest_reference is not None or statistics:
+                            scoped_skill, scoped_tool = "application_status", "umc.applications"
+                            scoped_arguments = application_page_arguments({"pageIndex": 1, "pageSize": 100})
+                            if latest_reference:
+                                scoped_arguments["keyword"] = latest_reference
+                        elif (scoped_skill := current_profile_read(latest_content)):
+                            scoped_tool = PROFILE_TOOLS[scoped_skill]
                     keyword_route = (
-                        resolve_configured_skill(latest_content, route_catalog, canonicalize=False)
-                        or resolve_skill(latest_content)
+                        SkillRoute(scoped_skill, "data_query", scoped_tool, "answer", routing_locked=True)
+                        if scoped_tool else
+                        (resolve_configured_skill(latest_content, route_catalog, canonicalize=False)
+                         or resolve_skill(latest_content))
                     )
-                    if keyword_route.mode != "portal_navigation" and (
+                    if not scoped_tool and keyword_route.mode != "portal_navigation" and (
                         basic_application_list or self.is_application_list_request(latest_content)
                     ):
                         application_status_entry = next(
@@ -1670,18 +1959,20 @@ class DSHService:
                             keyword_route = self.route_shape_for_skill(
                                 "application_status", route_catalog, routing_locked=True
                             )
-                    general_enquiry_policy = not latest_attachment and is_general_enquiry_policy(latest_content)
-                    if general_enquiry_policy:
+                    standalone_policy = not latest_attachment and (
+                        is_general_enquiry_policy(latest_content) or general_refund_policy(latest_content)
+                    )
+                    if standalone_policy:
                         keyword_route = SkillRoute("general_knowledge", "knowledge", "knowledge.search", "summary", routing_locked=True)
                         messages = [{"role": "user", "content": latest_content}]
-                    route_context = {} if general_enquiry_policy else route_context_from_history(history, route_catalog)
+                    route_context = {} if standalone_policy else route_context_from_history(history, route_catalog)
                     # The current question is sent separately to the router;
                     # keep only preceding turns in the auxiliary context.
                     if route_context.get("recentMessages") and route_context["recentMessages"][-1].get("role") == "user" and route_context["recentMessages"][-1].get("content") == latest_content:
                         route_context["recentMessages"] = route_context["recentMessages"][:-1]
                     active_skill_id = str(route_context.get("activeSkillId") or "")
                     cross_skill_handoff: dict[str, Any] | None = None
-                    if active_skill_id and not basic_application_list:
+                    if active_skill_id and not basic_application_list and not scoped_tool:
                         active_catalog_entry = next(
                             (item for item in route_catalog if str(item.get("skillId") or "") == active_skill_id),
                             None,
@@ -1798,7 +2089,11 @@ class DSHService:
                         tool_request = parse_tool_request(latest_content) if latest_user else None
                     if handoff_tool_request and not latest_attachment:
                         tool_request = handoff_tool_request
-                    if route.mode in {"portal_action", "portal_navigation"}:
+                    if scoped_tool:
+                        # Exact scoped reads still require the published Skill and
+                        # its enabled Tool; they never fall back to a different source.
+                        tool_request = (scoped_tool, scoped_arguments) if scoped_tool in allowed_tool_names else None
+                    elif route.mode in {"portal_action", "portal_navigation"}:
                         # Downloads, exports, payments, and refunds are visible
                         # Portal actions only for this read-only release.
                         tool_request = None
@@ -1949,7 +2244,7 @@ class DSHService:
                                 response_language=response_language,
                                 operator_prompt=str(getattr(self.settings, "system_prompt", "") or ""),
                                 skill_content=selected_skill.content if selected_skill else "",
-                                profile_context=None if general_enquiry_policy else profile_context,
+                                profile_context=None if standalone_policy else profile_context,
                             ),
                         },
                     )
@@ -2098,20 +2393,49 @@ class DSHService:
                             if event.event_type == "user.message" and event.event_json.get("requestId") != principal.request_id
                         ), "")
                         payable = await read_application_payable(
-                            self.tool_gateway.platform, principal, profile_context, self.settings,
+                            self.tool_gateway.platform, principal, profile_context,
                             tool_name, arguments, tool_result, latest_content, previous_question,
                         )
                         if payable is not None:
                             tool_result = {**tool_result, "paymentPreview": payable}
+                            await self.append_event(db, conversation, "customer.portal.read.evidence", {
+                                "requestId": principal.request_id, "kind": "application_payable",
+                                "method": "POST", "endpoint": PAYMENT_PREVIEW,
+                                "outcome": payable["payableStatus"],
+                            })
                         masking_policy = str((tool_definition_by_name.get(tool_name) or {}).get("maskingPolicy") or "default")
                         masked_tool_result = mask_tool_result(tool_result, masking_policy)
-                        if tool_name == "umc.applications" and not latest_attachment and not forced_response_message:
+                        if scoped_tool == "umc.applications" and latest_reference is not None:
+                            verified = latest_application_answer(
+                                masked_tool_result, response_language, latest_reference, mode=application_mode,
+                            )
+                            if verified:
+                                forced_response_message, reference = verified
+                                if reference:
+                                    await self.append_event(db, conversation, "application.latest.binding", {
+                                        "profileId": principal.profile_id, "reference": reference,
+                                        "requestId": principal.request_id,
+                                    })
+                        elif scoped_tool == "umc.services.eligible":
+                            forced_response_message = catalogue_answer(masked_tool_result, response_language)
+                        elif scoped_tool == "umc.profile.summary":
+                            forced_response_message = profile_status_answer(
+                                masked_tool_result, response_language, question=profile_question,
+                                name=profile_context.active_profile_name if profile_context else None,
+                            )
+                        elif tool_name == "umc.applications" and not latest_attachment and not forced_response_message:
                             forced_response_message = application_list_answer(
                                 latest_content, masked_tool_result, response_language, profile_context,
                                 allow_global_view=global_application_list,
                             )
+                            if forced_response_message and statistics and scoped_tool == "umc.applications":
+                                await self.append_event(db, conversation, "application.count.binding", {
+                                    "profileId": principal.profile_id, "requestId": principal.request_id,
+                                })
                         if tool_name == "umc.book_by_isbn" and not latest_attachment and not forced_response_message:
                             isbn_response = isbn_lookup_answer(str(arguments.get("isbn") or ""), masked_tool_result, response_language)
+                        if payable and not latest_attachment and not forced_response_message:
+                            forced_response_message = application_payable_reply(latest_content, payable, response_language)
                         # OCR text is sensitive customer data.  Keep the OCR
                         # output inside this process and persist only bounded
                         # reference hints for the audit trail.
@@ -2176,7 +2500,7 @@ class DSHService:
                                     "content": (
                                         "Address only the general policy stated in public-facing knowledge. Omit internal identifiers, internal-only workflow details, and personal or Profile data.\n"
                                         + self.answer_tool_evidence(tool_name, tool_result, masking_policy)
-                                        if general_enquiry_policy else
+                                        if standalone_policy else
                                         "TRUSTED TOOL RESULT: The lookup below has already completed. "
                                         "Use these returned values as the authoritative source for the answer. "
                                         "Do not ask the user to confirm a profile, category, or record that is already present, "
@@ -2361,6 +2685,12 @@ class DSHService:
                                 handoff_skill_id=attachment_handoff_skill_id,
                                 handoff_result=attachment_handoff_result,
                             )
+                    if scoped_tool and not forced_response_message:
+                        forced_response_message = (
+                            "لم أتمكن من التحقق من هذه المعلومات في الملف المحدد. راجع السجل في البوابة أو أعد المحاولة."
+                            if response_language == "ar" else
+                            "I couldn’t verify this information for the selected profile. Check the record in the portal or try again."
+                        )
                     if basic_application_list and not forced_response_message:
                         forced_response_message = (
                             "تعذر جلب طلباتك من البوابة حالياً. يرجى المحاولة مرة أخرى."
