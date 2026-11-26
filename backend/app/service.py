@@ -3520,9 +3520,16 @@ class DSHService:
                 return fallback,False,'deterministic_complete_structured_list'
         if evidence.get('result') == 'no_permission':
             return fallback, False, 'deterministic_permission_denial'
+        if evidence.get('workflowState') in {'documentation_grounded_list', 'visible_team_task_list'}:
+            return fallback, False, 'deterministic_verified_list'
         if evidence.get('workflowState') in {'previous_answer_fields_verified','inspection_sla_api_verified', 'team_member_cards_full', 'inspection_detail_full', 'inspection_target_history_guard', 'inspection_overdue_full', 'overdue_object_clarification'}:
             return fallback, False, 'deterministic_bound_business_facts'
-        if evidence.get('workflowState') in {'issued_license_exact', 'pending_ticket_sla', 'ticket_application_reference', 'violation_exact_evidence', 'exact_finance_record', 'inspection_history_by_violations', 'application_related_status'}:
+        if evidence.get('workflowState') in {
+            'issued_license_exact', 'pending_ticket_sla', 'ticket_application_reference', 'violation_exact_evidence',
+            'exact_finance_record', 'inspection_history_by_violations', 'application_related_status',
+            'inspection_bound_workflow', 'finance_bound_record', 'ticket_bound_exact', 'ticket_sla_scoped',
+            'finance_refunds_locked', 'licensing_bound_modification',
+        }:
             return fallback, False, 'deterministic_verified_records'
         if evidence.get('workflowState') == 'assignment_rechecked':
             return fallback, False, 'deterministic_assignment_comparison'
@@ -4169,7 +4176,9 @@ class DSHService:
                                         {'facts':[fact], 'answerShape':'list'}).get('recordIdentity'):
                                     continue
                                 relevant.append(fact)
-                            evidence = {**evidence, 'facts':relevant, 'answerShape':'overview',
+                            shape = ('list' if evidence.get('workflowState') == 'documentation_grounded_list'
+                                     else 'overview')
+                            evidence = {**evidence, 'facts':relevant, 'answerShape':shape,
                                 'sourcePage':evidence.get('page') or '', 'page':'', 'selectedState':'',
                                 'scope':'unknown'}
                         stage_times['businessProjectionMs'] = round((time.perf_counter()-projection_started)*1000, 2)

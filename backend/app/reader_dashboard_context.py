@@ -1,4 +1,6 @@
 """Carry applied Dashboard hints as constraints, never as observed facts."""
+from datetime import date
+import re
 from urllib.parse import urlsplit
 
 
@@ -49,3 +51,40 @@ def verify_dashboard_context(expected, observation, user_id):
             or not timezone_receipt.get('observed')
             or timezone_receipt.get('observed') != timezone_receipt.get('resolvedRequested')):
         raise PipelineError('dashboard_page_context_unverified', 'planning')
+
+
+_DASHBOARD_CARD_LABELS = {
+    'serviceApplicationCard': ('Service applications', 'طلبات الخدمات'),
+    'profileVerificationCard': ('Profile verifications', 'عمليات التحقق من الملفات الشخصية'),
+    'enquiryCard': ('Enquiries', 'الاستفسارات'),
+    'refundCard': ('Refunds', 'المبالغ المستردة'),
+    'appealCard': ('Appeals', 'التظلمات'),
+}
+
+
+def dashboard_overview_facts(receipt, language):
+    """Format the verified portal's live date bounds and aggregate card counts."""
+    overview = receipt.get('overview')
+    if receipt.get('verified') is not True or not isinstance(overview, dict):
+        return (), None
+    source = overview.get('sourcePath')
+    counts = overview.get('cardCounts')
+    start, end = overview.get('startDate'), overview.get('endDate')
+    if (not isinstance(source, str) or not re.fullmatch(r'/api/(?:[A-Za-z0-9_-]+/)*dashboard/overview', source)
+            or overview.get('httpStatus') != 200 or not isinstance(counts, dict)
+            or not all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) for value in (start, end))):
+        return (), None
+    try:
+        if date.fromisoformat(end) < date.fromisoformat(start):
+            return (), None
+    except ValueError:
+        return (), None
+    ar = language == 'ar'
+    cards = tuple(f'{label[ar]}: {counts[key]}' for key, label in _DASHBOARD_CARD_LABELS.items()
+                  if type(counts.get(key)) is int and counts[key] >= 0)
+    if not cards:
+        return (), None
+    label = receipt.get('periodLabel')
+    period = f'{label} ({start} to {end})' if isinstance(label, str) and re.fullmatch(r'[A-Za-z0-9 ()-]{1,80}', label) else f'{start} to {end}'
+    heading = f'نطاق تاريخ لوحة المعلومات: من {start} إلى {end}.' if ar else f'Dashboard date range: {period}.'
+    return (heading, *cards), {'endpoint': f'GET {source}', 'http': 200, 'startDate': start, 'endDate': end}

@@ -29,6 +29,7 @@ except ModuleNotFoundError:  # The production image installs Playwright and Chro
 UMC_PORTAL = os.getenv("UMC_PORTAL", "admin").strip().lower()
 ADMIN_BASE_URL = os.getenv("UMC_ADMIN_BASE_URL", "https://umc-adminportal.sol.daypop.ai").rstrip("/")
 UMC_BASE_URL = ADMIN_BASE_URL
+READER_DASHBOARD_PORTAL_ORIGIN = os.getenv('READER_DASHBOARD_PORTAL_ORIGIN', '').strip()
 TIMEOUT_SECONDS = float(os.getenv("PLATFORM_TIMEOUT_SECONDS", "30"))
 
 # Uvicorn configures this logger at INFO for container output.
@@ -2838,6 +2839,20 @@ def _dashboard_browser_context_options(context):
     return {'timezone_id': context.browserTimezone} if context is not None else {}
 
 
+def _reader_portal_origin(request: AdminPortalReadRequest) -> str:
+    # The integrated portal renders the applied filter contract. Only an
+    # authenticated Dashboard read with a validated context uses this origin.
+    if request.dashboard_context is not None and READER_DASHBOARD_PORTAL_ORIGIN:
+        configured = urlsplit(READER_DASHBOARD_PORTAL_ORIGIN)
+        if (configured.scheme not in {'http', 'https'} or not configured.hostname
+                or configured.username is not None or configured.password is not None
+                or configured.path not in {'', '/'} or configured.query or configured.fragment):
+            raise RuntimeError('dashboard_portal_origin_invalid')
+        return f'{configured.scheme}://{configured.netloc}'
+    upstream = urlsplit(UMC_BASE_URL)
+    return f'{upstream.scheme}://{upstream.netloc}'
+
+
 async def _settle_dashboard_requests(page, health):
     """Await actual allowed API completion and capture within the existing read budget.
 
@@ -2880,6 +2895,79 @@ async def _settle_dashboard_requests(page, health):
             page.remove_listener(event, signal)
 
 
+async def _restore_dashboard_preset(page, control, desired):
+    if (await control.count() != 1 or not await control.is_enabled()
+            or await control.get_attribute('data-reader-filter-context-field') != 'preset'
+            or await control.get_attribute('aria-haspopup') != 'listbox'):
+        raise RuntimeError('dashboard_preset_control_unavailable')
+    popup_id = await control.get_attribute('aria-controls')
+    if not popup_id:
+        raise RuntimeError('dashboard_preset_control_unavailable')
+    await control.click(timeout=READER_ACTION_TIMEOUT_MS)
+    try:
+        popup = page.locator('[id=' + json.dumps(popup_id) + '][role="listbox"]')
+        await popup.wait_for(state='visible', timeout=READER_ACTION_TIMEOUT_MS)
+        # The listbox can become visible before its animated options do.
+        choices = popup.locator('[role="option"][data-reader-filter-choice="immediate"]:visible')
+        await choices.first.wait_for(state='visible', timeout=READER_ACTION_TIMEOUT_MS)
+        count = await choices.count()
+        if not 1 <= count <= 20:
+            raise RuntimeError('dashboard_preset_value_not_observed')
+        values = [await choices.nth(i).get_attribute('data-reader-filter-option-value') for i in range(count)]
+        if any(not value for value in values) or len(set(values)) != count or desired not in values:
+            raise RuntimeError('dashboard_preset_value_not_observed')
+        option = choices.nth(values.index(desired))
+        if not await option.is_enabled():
+            raise RuntimeError('dashboard_preset_value_not_observed')
+        await option.click(timeout=READER_ACTION_TIMEOUT_MS)
+    finally:
+        if await control.get_attribute('aria-expanded') == 'true':
+            await control.press('Escape', timeout=READER_ACTION_TIMEOUT_MS)
+    await _settle_page(page)
+
+
+# These aggregate fields are the Dashboard overview card contract. Use only
+# fields actually returned by the portal and keep unrelated response data private.
+_DASHBOARD_OVERVIEW_CARDS = ('serviceApplicationCard', 'profileVerificationCard',
+                             'enquiryCard', 'refundCard', 'appealCard')
+
+
+def _dashboard_overview_projection(health, portal_origin):
+    candidates = _reader_api_discovery_state(health)['candidates']
+    captures = health.get('collectionRequests', {})
+    matches = []
+    for key, candidate in candidates.items():
+        captured = captures.get(key) or {}
+        url = urlsplit(captured.get('url', ''))
+        # The captured request is bound to its success response, same portal,
+        # overview operation, and exact start/end parameters.
+        if (candidate.get('policyState') != 'allowed' or candidate.get('status') != 200
+                or captured.get('method') != 'GET'
+                or f'{url.scheme}://{url.netloc}' != portal_origin
+                or not url.path.endswith('/dashboard/overview')):
+            continue
+        parameters = captured.get('parameters') or {}
+        start, end = parameters.get('startDate'), parameters.get('endDate')
+        if not all(isinstance(x, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', x) for x in (start, end)):
+            continue
+        try:
+            if date.fromisoformat(end) < date.fromisoformat(start):
+                continue
+        except ValueError:
+            continue
+        body = candidate.get('responseEvidence') or {}
+        data = body.get('data') if isinstance(body, dict) else None
+        if not isinstance(data, dict) or body.get('isSuccess') is not True:
+            continue
+        counts = {card: data[card]['totalCount'] for card in _DASHBOARD_OVERVIEW_CARDS
+                  if isinstance(data.get(card), dict) and type(data[card].get('totalCount')) is int
+                  and data[card]['totalCount'] >= 0}
+        if counts:
+            matches.append({'sourcePath': url.path, 'startDate': start, 'endDate': end,
+                            'httpStatus': 200, 'cardCounts': counts})
+    return matches[0] if len(matches) == 1 else None
+
+
 async def _restore_dashboard_context(page, context, portal_origin, principal_user_id, *, allow_restore=True):
     """Replay only a marked Dashboard preset; independently compare role/scope.
 
@@ -2910,7 +2998,8 @@ async def _restore_dashboard_context(page, context, portal_origin, principal_use
         return {key: (item.get('collectionContext') or {}).get('parameterHashes', {})
                 for key, item in _reader_api_discovery_state(health)['candidates'].items()
                 if '/dashboard/' in key and item.get('policyState') == 'allowed'
-                and item.get('responseEvidence') is not None}
+                and item.get('responseEvidence') is not None
+                and {'startDate', 'endDate'} <= (item.get('collectionContext') or {}).get('parameterHashes', {}).keys()}
 
     original_captures = await settled_captures()
 
@@ -2918,6 +3007,7 @@ async def _restore_dashboard_context(page, context, portal_origin, principal_use
         result = {}
         for name in wanted:
             nodes = page.locator('[data-reader-filter-name=' + json.dumps(name) + '][data-reader-filter-value]:visible')
+            await nodes.first.wait_for(state='visible', timeout=READER_ACTION_TIMEOUT_MS)
             if await nodes.count() != 1:
                 raise RuntimeError('dashboard_applied_marker_not_unique')
             result[name] = await nodes.get_attribute('data-reader-filter-value')
@@ -2939,30 +3029,8 @@ async def _restore_dashboard_context(page, context, portal_origin, principal_use
             raise RuntimeError('dashboard_applied_context_changed_during_read')
         marker = page.locator('[data-reader-filter-name="timeFilter"][data-reader-filter-value]:visible')
         control = marker.locator('button[role="combobox"][data-reader-select-filter="true"]:visible')
-        if await control.count() != 1 or await control.get_attribute('data-reader-filter-context-field') != 'preset':
-            raise RuntimeError('dashboard_preset_control_unavailable')
-        # The same bounded selector verifies tag, popup ownership, enabled
-        # options and closes the popup. Labels are read, never translated.
-        options = await _select_only_filter(page, control)
-        popup_id = await control.get_attribute('aria-controls')
         desired = json.loads(wanted['timeFilter'])['preset']
-        await control.click(timeout=READER_ACTION_TIMEOUT_MS)
-        try:
-            popup = page.locator('[id=' + json.dumps(popup_id) + '][role="listbox"]')
-            await popup.wait_for(state='visible', timeout=READER_ACTION_TIMEOUT_MS)
-            choices = popup.locator('[role="option"][data-reader-filter-choice="immediate"]:visible')
-            values = [await choices.nth(i).get_attribute('data-reader-filter-option-value') for i in range(await choices.count())]
-            if (not values or len(values) > 20 or any(not v for v in values)
-                    or len(values) != len(set(values)) or desired not in values):
-                raise RuntimeError('dashboard_preset_value_not_observed')
-            label = (await choices.nth(values.index(desired)).inner_text()).strip()
-            if label not in options:
-                raise RuntimeError('dashboard_preset_value_not_observed')
-        finally:
-            if await control.get_attribute('aria-expanded') == 'true':
-                await control.press('Escape', timeout=READER_ACTION_TIMEOUT_MS)
-        await _select_only_filter(page, control, label)
-        await _settle_page(page)
+        await _restore_dashboard_preset(page, control, desired)
     after = await read_markers()
     if not same(after, wanted):
         raise RuntimeError('dashboard_applied_context_unconfirmed')
@@ -2973,11 +3041,15 @@ async def _restore_dashboard_context(page, context, portal_origin, principal_use
                    or all(hashes[name] == final_captures[key][name] for name in ('startDate', 'endDate'))
                    for key, hashes in original_captures.items())):
         raise RuntimeError('dashboard_context_response_not_refreshed')
+    native_time_filter = page.locator('[data-reader-filter-name="timeFilter"] '
+                                      'button[role="combobox"][data-reader-select-filter="true"]:visible')
+    label = await native_time_filter.get_attribute('data-reader-filter-selected') if await native_time_filter.count() == 1 else ''
     return {'verified': True, 'route': context.route, 'view': context.view, 'sameOrigin': True,
             'browserTimezone': timezone_evidence,
             'principalHash': _collection_digest(principal_user_id),
             'requestedFiltersHash': _collection_digest([item.model_dump() for item in context.filters]),
             'appliedFiltersHash': _collection_digest(after), 'restoredThroughObservedControl': changed,
+            'periodLabel': _sanitize_reader_text(label, max_chars=80),
             'refreshedOperations': sorted(final_captures) if changed else []}
 
 
@@ -4909,8 +4981,7 @@ async def _execute_admin_portal_read(request, authorization, x_request_id, x_use
         ):
             raise HTTPException(status_code=403, detail={"code": "button_not_permitted"})
 
-    portal_parts = urlsplit(UMC_BASE_URL)
-    portal_origin = f"{portal_parts.scheme}://{portal_parts.netloc}"
+    portal_origin = _reader_portal_origin(request)
     raw_token = forwarded[7:].strip()
 
     async def execute() -> tuple[list[str], list[str], list[str], bool, dict[str, Any] | None]:
@@ -5057,9 +5128,14 @@ async def _execute_admin_portal_read(request, authorization, x_request_id, x_use
                     # Conflicting planner actions never reuse the pre-action receipt.
                     stage = 'dashboard_context_final'
                     progress['stage'] = stage
-                    await _restore_dashboard_context(page, request.dashboard_context, portal_origin,
-                                                     permission_context['userId'], allow_restore=False)
+                    final_receipt = await _restore_dashboard_context(page, request.dashboard_context, portal_origin,
+                                                                    permission_context['userId'], allow_restore=False)
+                    if final_receipt['appliedFiltersHash'] != dashboard_receipt['appliedFiltersHash']:
+                        raise RuntimeError('dashboard_applied_context_changed_during_read')
                     observation = result[4] or {}
+                    overview = _dashboard_overview_projection(reader_health, portal_origin)
+                    if overview is not None:
+                        dashboard_receipt['overview'] = overview
                     observation['dashboardContextReceipt'] = dashboard_receipt
                     result = (*result[:4], observation)
                 if request.page_reads:

@@ -18,7 +18,7 @@ import unicodedata
 
 import httpx
 
-VERSION = 'three-language-bridge/37'
+VERSION = 'three-language-bridge/41'
 WORKFLOW_GUIDANCE = json.loads(
     (Path(__file__).parent / 'policies' / 'readonly_workflow_guidance.json').read_text(encoding='utf-8')
 )
@@ -92,6 +92,21 @@ _LITERAL = re.compile(
     r'\d+(?:[.,:/%+\-]\d+)*(?:%)?'
 )
 _MARKER = re.compile(r'__DSH_KEEP_[a-f0-9]{8}_\d+__')
+
+_ARABIC_GRAMMAR = re.compile(
+    r'\b(?:اعرض|أظهر|أرني|اذكر|أخبرني|هل|ماذا|الذي|التي|هذه|هذا|تلك|نفسها|نفسه|'
+    r'إلى|أي|الأحدث|الأقدم|الحالية|السابقة)\b'
+)
+_URDU_MARKERS = re.compile(r'[ٹڈڑںھہےپچژگک]|\b(?:اور|کے|کی|کو|نے|میں)\b')
+
+
+def has_clear_arabic_framing(prose):
+    """Distinguish Arabic grammar from the script shared by Arabic and Urdu."""
+    framing = re.sub(r'"[^"\n]*"|“[^”\n]*”|«[^»\n]*»', ' ', prose)
+    framing = ''.join(c for c in unicodedata.normalize('NFKC', framing)
+                      if not unicodedata.combining(c) and c != '\u0640')
+    return (not _URDU_MARKERS.search(framing)
+            and len(set(_ARABIC_GRAMMAR.findall(framing))) >= 2)
 
 
 class TranslationError(ValueError):
@@ -675,6 +690,10 @@ class TranslationBridge:
             + '. Keep English and Arabic source questions untranslated.' + correction,
             {'question': masked, 'previousQuestion':getattr(self,'_previous_question','')})
         language = response.get('language')
+        clear_arabic = has_clear_arabic_framing(prose)
+        can_request_urdu = re.search(r'\b(?:Urdu|اردو|الأردية|أردية|الأوردية|أوردية|أوردو)\b', prose, re.I)
+        if language == 'ur' and clear_arabic:
+            language = 'none'
         guidance = response.get('workflowGuidance')
         guidance = guidance if isinstance(guidance, str) and guidance in WORKFLOW_GUIDANCE else ''
         if language == 'none':
@@ -688,6 +707,10 @@ class TranslationBridge:
                     'Tagalog/Filipino=tl. Any other requested language, no instruction, or ambiguity means none. '
                     'Never answer or infer business intent.', {'question':original}, max_tokens=64)
                 reply = preference.get('reply_language')
+            # An output-language override needs a language named by the user.
+            # Native Urdu input continues through its own language branch.
+            if reply == 'ur' and not can_request_urdu:
+                reply = ''
             return NormalizedInput('', original, digest, reply_language=reply if reply in LANGUAGES else '',
                 credential_recovery=response.get('credentialRecoveryRequested') is True, workflow_guidance=guidance)
         if language not in LANGUAGES or not isinstance(response.get('english'), str) or not response['english'].strip():

@@ -52,6 +52,121 @@ def unwrap(body):
     return body['data']
 
 
+BASE_PATH = "/api/Enquiry/Management"
+TICKET_NUMBER = re.compile(r"HC-[0-9]{2}-(?:[0-9]{2}|[0-9]{4})-[0-9]+", re.I)
+PAGE_SIZE = 100
+MAX_PAGES = 50
+
+
+async def ticket_get(client, principal, origin, suffix, *, stage, params=None):
+    if not principal.umc_token:
+        raise PermissionError("ticket_identity_unavailable")
+    with http_stage(stage):
+        r = await client.get(origin.rstrip("/") + BASE_PATH + suffix, params=params, headers={
+            "Authorization": "Bearer " + principal.umc_token, "X-Request-ID": principal.request_id,
+        })
+    if r.status_code in {401, 403}:
+        raise PermissionError("ticket_source_denied")
+    r.raise_for_status()
+    if len(r.content) > 4 * 1024 * 1024:
+        raise ValueError("ticket_response_budget_exceeded")
+    return unwrap(r.json())
+
+
+async def ticket_account(client, principal, origin):
+    account = await ticket_get(client, principal, origin, "/UserInfo", stage="tickets.scope")
+    if not isinstance(account, dict) or type(account.get("isLeader")) is not bool:
+        raise ValueError("ticket_queue_scope_unverified")
+    return account
+
+
+def _queue_source(account):
+    return "/TeamTask/List" if account["isLeader"] else "/List"
+
+
+async def ticket_list_source(client, principal, origin):
+    return _queue_source(await ticket_account(client, principal, origin))
+
+
+async def read_ticket_list(client, principal, origin, source, *, completed=False, search=None, page_size=PAGE_SIZE):
+    rows = {}
+    total = None
+    for index in range(1, MAX_PAGES + 1):
+        params = {
+            "PageIndex": index, "PageSize": page_size, "SortBy": "id", "SortDirection": 1,
+            "IsEnquiryComplete": "true" if completed else "false",
+        }
+        if search:
+            params["SearchKey"] = search
+        page = await ticket_get(client, principal, origin, source, params=params,
+                                stage=f"tickets.{'completed' if completed else 'todo'}.page{index}")
+        if not isinstance(page, dict):
+            raise ValueError("ticket_queue_page_invalid")
+        count, items = page.get("total"), page.get("items")
+        if (
+            type(count) is not int or not 0 <= count <= MAX_PAGES * page_size or not isinstance(items, list)
+            or total is not None and count != total or page.get("pageIndex") != index
+            or len(items) != min(page_size, max(0, count - len(rows)))
+        ):
+            raise ValueError("ticket_queue_pagination_unverified")
+        total = count
+        for item in items:
+            number = item.get("enquiryNumber") if isinstance(item, dict) else None
+            if not isinstance(number, str) or not number.strip() or number.casefold() in rows:
+                raise ValueError("ticket_queue_duplicate_or_invalid_record")
+            rows[number.casefold()] = item
+        if len(rows) == total:
+            return rows
+    raise ValueError("ticket_queue_page_budget")
+
+
+async def read_ticket_exact(principal, origin, number, *, with_timeline=False, transport=None):
+    if not TICKET_NUMBER.fullmatch(number):
+        raise ValueError("ticket_reference_invalid")
+    async with httpx.AsyncClient(timeout=22, follow_redirects=False, transport=transport) as client:
+        account = await ticket_account(client, principal, origin)
+        source = _queue_source(account)
+        views = []
+        matched = None
+        for complete in (False, True):
+            batch = await read_ticket_list(client, principal, origin, source, completed=complete,
+                                           search=number, page_size=20)
+            views.append("completed" if complete else "todo")
+            matched = batch.get(number.casefold())
+            if matched:
+                break
+        receipt = {"endpoint": "GET " + BASE_PATH + source, "views": views, "matched": int(matched is not None)}
+        if not matched:
+            return None, [], receipt
+        source_id = str(matched.get("id") or "")
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", source_id):
+            raise ValueError("ticket_source_id_invalid")
+        detail = f"/{source_id}/EnquiryInfo"
+        info = await ticket_get(client, principal, origin, detail, stage="tickets.exact_detail")
+        if not isinstance(info, dict) or str(info.get("enquiryNumber") or "").casefold() != number.casefold():
+            raise ValueError("ticket_detail_binding_invalid")
+        timeline = []
+        if with_timeline:
+            timeline = await ticket_get(client, principal, origin, f"/{source_id}/Timeline", stage="tickets.exact_timeline")
+            if not isinstance(timeline, list) or not all(isinstance(row, dict) for row in timeline):
+                raise ValueError("ticket_timeline_invalid")
+        receipt["detail"] = "GET " + BASE_PATH + "/{id}/EnquiryInfo"
+        receipt["correspondenceVisible"] = account.get("isCustomerHappness") is True
+        if with_timeline:
+            receipt["timeline"] = "GET " + BASE_PATH + "/{id}/Timeline"
+        # Deadline and assignee may be exposed by the exact queue row only.
+        visible = {key: val for key, val in matched.items()
+                   if key in {"slaEndTime", "currentHander", "agnetname"} and val not in (None, "")}
+        return {**visible, **{key: val for key, val in info.items() if val not in (None, "")}}, timeline, receipt
+
+
+async def pending_ticket_sla_queue(principal, origin, *, transport=None):
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False, transport=transport) as client:
+        source = await ticket_list_source(client, principal, origin)
+        rows = await read_ticket_list(client, principal, origin, source)
+    return list(rows.values()), "GET " + BASE_PATH + source
+
+
 async def read_ticket(principal, origin, number, *, lookup, transport=None):
     if not principal.umc_token:raise PermissionError('ticket_identity_unavailable')
     counts={};populations=[]
@@ -89,3 +204,32 @@ async def read_ticket(principal, origin, number, *, lookup, transport=None):
         raise ValueError('ticket_detail_binding_invalid')
     audit['sourceId']=source
     return info,timeline,audit
+
+
+async def read_application_complaints(principal, origin, reference, *, views=(False, True), transport=None):
+    """Read authorized To Do and Completed results, then bind the exact parent."""
+    if not re.fullmatch(r"(?:ML|MC|FM)-[A-Z0-9]+(?:-[A-Z0-9]+)+(?:_\d+)?", reference, re.I):
+        raise ValueError("ticket_application_reference_invalid")
+    async with httpx.AsyncClient(timeout=22, follow_redirects=False, transport=transport) as client:
+        source = await ticket_list_source(client, principal, origin)
+        batches = await gather_reads(*(read_ticket_list(client, principal, origin, source,
+            completed=completed, search=reference, page_size=20) for completed in views))
+    matches, receipts = {}, []
+    for completed, rows in zip(views, batches):
+        exact = []
+        for row in rows.values():
+            if (str(row.get("applicationNo") or "").casefold() != reference.casefold()
+                    or row.get("enquiryTypeId") != 2):
+                continue
+            number = row["enquiryNumber"]
+            state = row.get("enquiryStatusObj")
+            if not TICKET_NUMBER.fullmatch(number) or not isinstance(state, dict):
+                raise ValueError("linked_complaint_identity_or_state_unverified")
+            if number in matches and matches[number] != state:
+                raise ValueError("linked_complaint_conflicting_states")
+            matches[number] = state
+            exact.append(number)
+        receipts.append({"endpoint": "GET " + BASE_PATH + source, "http": 200,
+                         "view": "completed" if completed else "todo",
+                         "rowCount": len(rows), "exactMatches": len(exact), "complete": True})
+    return tuple(matches.items()), receipts

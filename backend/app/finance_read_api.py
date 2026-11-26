@@ -5,6 +5,7 @@ match references locally. Only payment fields survive the projection. No
 applicant account/contact data, dynamic URL or write operation is accepted.
 """
 import hashlib,json,re
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import httpx
 from .ticket_read_api import unwrap,gather_reads
@@ -159,17 +160,16 @@ async def read_application_fee_lines(principal, origin, application_number, *, c
     return lines, total, currency
 
 
-async def read_transaction_number(principal, origin, number, *, transport=None):
+async def read_transaction_number(principal, origin, number, *, include_currency=True, transport=None):
     """Read the same transaction detail endpoint as the authenticated Finance page."""
     if not FINANCE_NUMBER.fullmatch(number):
         raise ValueError("finance_transaction_number_invalid")
     if not principal.umc_token:
         raise PermissionError("finance_missing_identity")
     headers = {"Authorization": "Bearer " + principal.umc_token, "X-Request-ID": principal.request_id}
-    try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=False, transport=transport) as client:
-            with http_stage("finance_api.exact_transaction"):
-                response = await client.get(origin.rstrip("/") + "/api/admin/finance/transactions/" + number, headers=headers)
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False, transport=transport) as client:
+        with http_stage("finance_api.exact_transaction"):
+            response = await client.get(origin.rstrip("/") + "/api/admin/finance/transactions/" + number, headers=headers)
         if response.status_code in (401, 403):
             raise PermissionError("finance_read_denied")
         if response.status_code == 404:
@@ -178,15 +178,85 @@ async def read_transaction_number(principal, origin, number, *, transport=None):
         if len(response.content) > 2 * 1024 * 1024:
             raise ValueError("finance_response_budget")
         detail = unwrap(response.json())
-    except httpx.InvalidURL as exc:
-        raise ValueError("finance_transaction_url_invalid") from exc
-    row = (detail.get("transaction") or detail.get("paymentTransactionInfo")) if isinstance(detail, dict) else None
-    if not isinstance(row, dict) or str(row.get("transactionNo") or "").casefold() != number.casefold():
-        raise ValueError("finance_transaction_binding")
-    record = project({**row, "referenceNumber": str(row.get("referenceNumber") or "")})
+        row = (detail.get("transaction") or detail.get("paymentTransactionInfo")) if isinstance(detail, dict) else None
+        if not isinstance(row, dict) or str(row.get("transactionNo") or "").casefold() != number.casefold():
+            raise ValueError("finance_transaction_binding")
+        record = project({**row, "referenceNumber": str(row.get("referenceNumber") or "")})
+        receipts = [{"endpoint": "GET /api/admin/finance/transactions/{transactionNo}", "http": 200}]
+        currency = record.get("currency") or row.get("currencyCode") or detail.get("currency")
+        if include_currency and not currency:
+            # The detail DTO can omit currency. Match the same transaction in
+            # the caller-authorized list on the connection that read the detail.
+            path = "/api/admin/finance/transactions"
+            try:
+                with http_stage("finance_api.transaction_currency"):
+                    response = await client.get(origin.rstrip("/") + path, headers=headers,
+                        params={"KeyWord": number, "PageIndex": 1, "PageSize": 20},
+                        timeout=httpx.Timeout(12.0, read=27.0))
+                if response.status_code == 200 and len(response.content) <= 2 * 1024 * 1024:
+                    data = unwrap(response.json())
+                    items = data.get("items") if isinstance(data, dict) else None
+                    matched = [v for v in (items or []) if isinstance(v, dict)
+                               and str(v.get("transactionNo") or "").casefold() == number.casefold()]
+                    if len(matched) == 1:
+                        currency = matched[0].get("currency")
+                    receipts.append({"endpoint": "GET " + path, "http": 200, "exactMatches": len(matched)})
+            except (httpx.HTTPError, ValueError, TypeError):
+                pass
+        if isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency):
+            record["currency"] = currency
+        else:
+            record.pop("currency", None)
+        record["readReceipts"] = receipts
     record["paymentDescription"] = str(row.get("description") or "").strip()[:180]
+    for field in ("createdOn", "completedAt"):
+        value = row.get(field)
+        if isinstance(value, str) and len(value) <= 40:
+            try:
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            record[field] = value
+    linked = detail.get("applicationItems") or detail.get("applicationDatas") or []
+    if not isinstance(linked, list):
+        raise ValueError("finance_linked_application_shape")
     record["applicationNumbers"] = tuple(dict.fromkeys(
-        item["applicationNumber"] for item in (detail.get("applicationItems") or detail.get("applicationDatas") or [])
+        item["applicationNumber"] for item in linked
         if isinstance(item, dict) and re.fullmatch(r"[A-Z]{2}-\d+(?:-\d+)+", str(item.get("applicationNumber") or ""))
     ))
+    states = {}
+    for reference in record["applicationNumbers"]:
+        items = [item for item in linked if isinstance(item, dict) and item.get("applicationNumber") == reference]
+        if len(items) == 1 and isinstance(items[0].get("applicationStatusObj"), dict):
+            states[reference] = {
+                key: text.strip() for key, text in items[0]["applicationStatusObj"].items()
+                if key in {"name", "nameEn", "nameAr"} and isinstance(text, str) and 0 < len(text.strip()) <= 100
+            }
+    record["applicationStatuses"] = states
     return record
+
+
+async def read_refund_overview(principal, origin, *, transport=None):
+    """Read the Finance Refunds view, with no alternate-module fallback."""
+    if not principal.umc_token:
+        raise PermissionError("finance_refund_identity_unavailable")
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False, transport=transport) as client:
+        with http_stage("finance_api.refund_list"):
+            response = await client.get(origin.rstrip("/") + "/api/admin/payments/refunds",
+                params={"pageIndex": 1, "pageSize": 20},
+                headers={"Authorization": "Bearer " + principal.umc_token, "X-Request-ID": principal.request_id})
+    if response.status_code in {401, 403}:
+        raise PermissionError("finance_refund_read_denied")
+    response.raise_for_status()
+    if len(response.content) > 2 * 1024 * 1024:
+        raise ValueError("finance_refund_response_budget")
+    data = unwrap(response.json())
+    if not isinstance(data, dict):
+        raise ValueError("finance_refund_page_invalid")
+    count, rows = data.get("totalCount", data.get("total")), data.get("items")
+    if (type(count) is not int or count < 0 or not isinstance(rows, list)
+            or len(rows) > count or count and not rows or any(not isinstance(row, dict) for row in rows)):
+        raise ValueError("finance_refund_page_unverified")
+    return count, tuple({key: row[key] for key in ("refundNo", "refundNumber", "applicationNo",
+                 "transactionNo", "status", "statusObj", "amount", "currency") if key in row}
+                        for row in rows)
